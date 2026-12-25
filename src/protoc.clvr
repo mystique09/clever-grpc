@@ -1,0 +1,1417 @@
+package clever_grpc
+
+import std.strings.{fromUtf8Lossy, parseI64, parseU64, stringBuilder}
+
+// Pure-CleverLang Protocol Buffers v3 (.proto) Lexer, O(N) Parser & Code Generator (`clever-protoc`).
+// Parses real proto3 schemas:
+//   - `syntax = "proto3";`, `package ...;`, `import ...;`, `option ...;`, `reserved ...;`
+//   - `//` line comments and `/* ... */` block comments
+//   - `message` (including nested messages/enums, `repeated`, `optional`, `oneof`, `map<K, V>`)
+//   - `enum` (with positive/negative tag values and field options)
+//   - `service` & `rpc` (unary, server-streaming, client-streaming, bidirectional streaming)
+// Emits idiomatic, zero-unsafe CleverLang (`data`, `enum`, `.encodeProto()`, `decode*Proto()`,
+// and typed HTTP/2 & gRPC-Web service path constants + client stub wrappers).
+
+// ---- Proto3 AST ---------------------------------------------------------------------------
+
+@derive(Eq)
+data ProtoEnumValue(val name: String, val number: I32)
+
+@derive(Eq)
+data ProtoEnumDef(val name: String, val values: Buf<ProtoEnumValue>)
+
+@derive(Eq)
+data ProtoFieldDecl(
+  val name: String,
+  val fieldType: String,
+  val fieldNum: U32,
+  val isRepeated: Bool,
+  val isOptional: Bool,
+  val isMap: Bool,
+  val mapKeyType: String,
+  val mapValType: String
+)
+
+@derive(Eq)
+data ProtoOneofDecl(val name: String, val fields: Buf<ProtoFieldDecl>)
+
+@derive(Eq)
+data ProtoMessageDef(
+  val name: String,
+  val fields: Buf<ProtoFieldDecl>,
+  val oneofs: Buf<ProtoOneofDecl>
+)
+
+@derive(Eq)
+data ProtoRpcMethod(
+  val name: String,
+  val reqType: String,
+  val resType: String,
+  val clientStreaming: Bool,
+  val serverStreaming: Bool
+)
+
+@derive(Eq)
+data ProtoServiceDef(
+  val name: String,
+  val methods: Buf<ProtoRpcMethod>
+)
+
+@derive(Eq)
+data ProtoFile(
+  val syntax: String,
+  val pkg: String,
+  val imports: Buf<String>,
+  val enums: Buf<ProtoEnumDef>,
+  val messages: Buf<ProtoMessageDef>,
+  val services: Buf<ProtoServiceDef>
+)
+
+// ---- Tokenizer ----------------------------------------------------------------------------
+
+@derive(Eq)
+enum ProtoTokKind {
+  Ident,
+  IntLit,
+  StrLit,
+  Symbol,
+  Eof
+}
+
+@derive(Eq)
+data ProtoTok(val kind: ProtoTokKind, val text: String)
+
+private fun isIdentStart(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+
+private fun isIdentCont(c: U8): Bool =
+  isIdentStart(c) || (c >= 48u8 && c <= 57u8) || c == 46u8
+
+private fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+private fun tokenizeProto(src: &String): Result<Buf<ProtoTok>, String> {
+  val b = src.utf8
+  var toks = Buf<ProtoTok>()
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) {
+      i = i + 1u64
+    } else if (c == 47u8 && i + 1u64 < b.len && b[i + 1u64] == 47u8) {
+      i = i + 2u64
+      while (i < b.len && b[i] != 10u8) decreases (b.len - i) {
+        i = i + 1u64
+      }
+    } else if (c == 47u8 && i + 1u64 < b.len && b[i + 1u64] == 42u8) {
+      i = i + 2u64
+      var closed = false
+      while (i + 1u64 < b.len) decreases (b.len - i) {
+        if (b[i] == 42u8 && b[i + 1u64] == 47u8) {
+          i = i + 2u64
+          closed = true
+          break
+        }
+        i = i + 1u64
+      }
+      if (!closed) {
+        return Err("unterminated block comment in .proto source")
+      }
+    } else if (c == 34u8 || c == 39u8) {
+      val quote = c
+      i = i + 1u64
+      var out = Bytes()
+      var closed = false
+      while (i < b.len) decreases (b.len - i) {
+        val ch = b[i]
+        if (ch == 92u8 && i + 1u64 < b.len) {
+          out.push(b[i + 1u64])
+          i = i + 2u64
+        } else if (ch == quote) {
+          i = i + 1u64
+          closed = true
+          break
+        } else {
+          out.push(ch)
+          i = i + 1u64
+        }
+      }
+      if (!closed) {
+        return Err("unterminated string literal in .proto source")
+      }
+      toks.push(ProtoTok(ProtoTokKind.StrLit, fromUtf8Lossy(out)))
+    } else if (isIdentStart(c) || (c == 46u8 && i + 1u64 < b.len && isIdentStart(b[i + 1u64]))) {
+      val start = i
+      i = i + 1u64
+      while (i < b.len && isIdentCont(b[i])) decreases (b.len - i) {
+        i = i + 1u64
+      }
+      toks.push(ProtoTok(ProtoTokKind.Ident, fromUtf8Lossy(protoCopyRange(b, start, i))))
+    } else if (isDigit(c) || (c == 45u8 && i + 1u64 < b.len && isDigit(b[i + 1u64]))) {
+      val start = i
+      i = i + 1u64
+      while (i < b.len && (isDigit(b[i]) || b[i] == 120u8 || b[i] == 88u8 ||
+        (b[i] >= 65u8 && b[i] <= 70u8) || (b[i] >= 97u8 && b[i] <= 102u8))) decreases (b.len - i) {
+        i = i + 1u64
+      }
+      toks.push(ProtoTok(ProtoTokKind.IntLit, fromUtf8Lossy(protoCopyRange(b, start, i))))
+    } else {
+      toks.push(ProtoTok(ProtoTokKind.Symbol, fromUtf8Lossy(protoCopyRange(b, i, i + 1u64))))
+      i = i + 1u64
+    }
+  }
+  toks.push(ProtoTok(ProtoTokKind.Eof, ""))
+  Ok(toks)
+}
+
+// ---- O(N) Recursive-Descent Proto3 Parser -------------------------------------------------
+
+private fun tokKindAt(toks: &Buf<ProtoTok>, pos: U64): ProtoTokKind {
+  if (pos >= toks.len) { return ProtoTokKind.Eof }
+  toks[pos].kind
+}
+
+private fun tokTextAt(toks: &Buf<ProtoTok>, pos: U64): String {
+  if (pos >= toks.len) { return "" }
+  toks[pos].text.share()
+}
+
+private fun pAdvance(toks: &Buf<ProtoTok>, pos: &mut U64): ProtoTok {
+  if (pos >= toks.len) { return ProtoTok(ProtoTokKind.Eof, "") }
+  val t = ProtoTok(toks[pos].kind, toks[pos].text.share())
+  pos = pos + 1u64
+  t
+}
+
+private fun pExpectSym(toks: &Buf<ProtoTok>, pos: &mut U64, sym: &String): Result<Bool, String> {
+  val t = pAdvance(toks, pos)
+  if (t.kind == ProtoTokKind.Symbol && t.text == sym) { return Ok(true) }
+  Err("expected '$sym' in .proto, got '${t.text}'")
+}
+
+private fun pExpectIdent(toks: &Buf<ProtoTok>, pos: &mut U64): Result<String, String> {
+  val t = pAdvance(toks, pos)
+  if (t.kind == ProtoTokKind.Ident) { return Ok(t.text.share()) }
+  Err("expected identifier in .proto, got '${t.text}'")
+}
+
+private fun pParseI32(txt: &String): Result<I32, String> {
+  val pr = parseI64(txt, 10u32)
+  when (pr) {
+    is Ok -> Ok(pr.value.truncI32())
+    is Err -> Err("invalid integer literal in .proto: $txt")
+  }
+}
+
+private fun pParseU32(txt: &String): Result<U32, String> {
+  val pr = parseU64(txt, 10u32)
+  when (pr) {
+    is Ok -> Ok(pr.value.truncU32())
+    is Err -> Err("invalid unsigned field number in .proto: $txt")
+  }
+}
+
+private fun pSkipBrackets(toks: &Buf<ProtoTok>, pos: &mut U64) {
+  if (tokTextAt(toks, pos) != "[") { return }
+  pAdvance(toks, pos)
+  var depth = 1u64
+  for (step in 0u64 until 16384u64) {
+    if (depth == 0u64) { break }
+    val t = pAdvance(toks, pos)
+    val txt = t.text.share()
+    if (t.kind == ProtoTokKind.Eof) { break }
+    if (txt == "[") { depth = depth + 1u64 }
+    else if (txt == "]") { depth = depth - 1u64 }
+  }
+}
+
+private fun pSkipBraces(toks: &Buf<ProtoTok>, pos: &mut U64) {
+  if (tokTextAt(toks, pos) != "{") { return }
+  pAdvance(toks, pos)
+  var depth = 1u64
+  for (step in 0u64 until 65536u64) {
+    if (depth == 0u64) { break }
+    val t = pAdvance(toks, pos)
+    val txt = t.text.share()
+    if (t.kind == ProtoTokKind.Eof) { break }
+    if (txt == "{") { depth = depth + 1u64 }
+    else if (txt == "}") { depth = depth - 1u64 }
+  }
+}
+
+private fun pSkipStatement(toks: &Buf<ProtoTok>, pos: &mut U64) {
+  for (step in 0u64 until 65536u64) {
+    val k = tokKindAt(toks, pos)
+    if (k == ProtoTokKind.Eof) { break }
+    val txt = tokTextAt(toks, pos)
+    if (txt == ";") { pAdvance(toks, pos); break }
+    if (txt == "{") { pSkipBraces(toks, pos) }
+    else { pAdvance(toks, pos) }
+  }
+}
+
+private fun pParseEnum(
+  toks: &Buf<ProtoTok>,
+  pos: &mut U64,
+  enums: &mut Buf<ProtoEnumDef>,
+  namePrefix: &String
+): Result<Bool, String> {
+  val rawName = pExpectIdent(toks, pos)?
+  val fullName = if (namePrefix.utf8.len > 0u64) { "${namePrefix}_${rawName}" } else { rawName }
+  pExpectSym(toks, pos, "{")?
+  var values = Buf<ProtoEnumValue>()
+  for (step in 0u64 until 65536u64) {
+    if (tokKindAt(toks, pos) == ProtoTokKind.Eof) { return Err("unexpected EOF in enum $fullName") }
+    val txt = tokTextAt(toks, pos)
+    if (txt == "}") { pAdvance(toks, pos); break }
+    if (txt == ";") { pAdvance(toks, pos) }
+    else if (txt == "option" || txt == "reserved") {
+      pSkipStatement(toks, pos)
+    } else {
+      val vName = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, "=")?
+      val numTok = pAdvance(toks, pos)
+      val num = pParseI32(numTok.text)?
+      pSkipBrackets(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      values.push(ProtoEnumValue(vName, num))
+    }
+  }
+  enums.push(ProtoEnumDef(fullName, values))
+  Ok(true)
+}
+
+private fun pParseOneof(toks: &Buf<ProtoTok>, pos: &mut U64): Result<ProtoOneofDecl, String> {
+  val name = pExpectIdent(toks, pos)?
+  pExpectSym(toks, pos, "{")?
+  var fields = Buf<ProtoFieldDecl>()
+  for (step in 0u64 until 65536u64) {
+    if (tokKindAt(toks, pos) == ProtoTokKind.Eof) { return Err("unexpected EOF in oneof $name") }
+    val txt = tokTextAt(toks, pos)
+    if (txt == "}") { pAdvance(toks, pos); break }
+    if (txt == ";") { pAdvance(toks, pos) }
+    else if (txt == "option") { pSkipStatement(toks, pos) }
+    else {
+      val fType = pExpectIdent(toks, pos)?
+      val fName = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, "=")?
+      val numTok = pAdvance(toks, pos)
+      val fNum = pParseU32(numTok.text)?
+      pSkipBrackets(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      fields.push(ProtoFieldDecl(fName, fType, fNum, false, false, false, "", ""))
+    }
+  }
+  Ok(ProtoOneofDecl(name, fields))
+}
+
+private fun pParseMessage(
+  toks: &Buf<ProtoTok>,
+  pos: &mut U64,
+  enums: &mut Buf<ProtoEnumDef>,
+  messages: &mut Buf<ProtoMessageDef>,
+  namePrefix: &String,
+  remDepth: U64
+): Result<Bool, String>
+  decreases (remDepth)
+{
+  if (remDepth == 0u64) { return Err("proto message nesting exceeds max depth 32") }
+  val rawName = pExpectIdent(toks, pos)?
+  val fullName = if (namePrefix.utf8.len > 0u64) { "${namePrefix}_${rawName}" } else { rawName }
+  pExpectSym(toks, pos, "{")?
+  var fields = Buf<ProtoFieldDecl>()
+  var oneofs = Buf<ProtoOneofDecl>()
+
+  for (step in 0u64 until 65536u64) {
+    if (tokKindAt(toks, pos) == ProtoTokKind.Eof) { return Err("unexpected EOF in message $fullName") }
+    val txt = tokTextAt(toks, pos)
+    if (txt == "}") { pAdvance(toks, pos); break }
+    if (txt == ";") { pAdvance(toks, pos) }
+    else if (txt == "option" || txt == "reserved" || txt == "extensions") {
+      pSkipStatement(toks, pos)
+    } else if (txt == "enum") {
+      pAdvance(toks, pos)
+      pParseEnum(toks, pos, enums, fullName)?
+    } else if (txt == "message") {
+      pAdvance(toks, pos)
+      pParseMessage(toks, pos, enums, messages, fullName, remDepth - 1u64)?
+    } else if (txt == "oneof") {
+      pAdvance(toks, pos)
+      val oo = pParseOneof(toks, pos)?
+      oneofs.push(oo)
+    } else if (txt == "map") {
+      pAdvance(toks, pos)
+      pExpectSym(toks, pos, "<")?
+      val kType = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, ",")?
+      val vType = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, ">")?
+      val fName = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, "=")?
+      val numTok = pAdvance(toks, pos)
+      val fNum = pParseU32(numTok.text)?
+      pSkipBrackets(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      fields.push(ProtoFieldDecl(fName, "map", fNum, false, false, true, kType, vType))
+    } else {
+      var isRep = false
+      var isOpt = false
+      if (txt == "repeated") { pAdvance(toks, pos); isRep = true }
+      else if (txt == "optional") { pAdvance(toks, pos); isOpt = true }
+      else if (txt == "required") { pAdvance(toks, pos) }
+      val fType = pExpectIdent(toks, pos)?
+      val fName = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, "=")?
+      val numTok = pAdvance(toks, pos)
+      val fNum = pParseU32(numTok.text)?
+      pSkipBrackets(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      fields.push(ProtoFieldDecl(fName, fType, fNum, isRep, isOpt, false, "", ""))
+    }
+  }
+
+  messages.push(ProtoMessageDef(fullName, fields, oneofs))
+  Ok(true)
+}
+
+private fun pParseService(
+  toks: &Buf<ProtoTok>,
+  pos: &mut U64,
+  services: &mut Buf<ProtoServiceDef>
+): Result<Bool, String> {
+  val name = pExpectIdent(toks, pos)?
+  pExpectSym(toks, pos, "{")?
+  var methods = Buf<ProtoRpcMethod>()
+  for (step in 0u64 until 65536u64) {
+    if (tokKindAt(toks, pos) == ProtoTokKind.Eof) { return Err("unexpected EOF in service $name") }
+    val txt = tokTextAt(toks, pos)
+    if (txt == "}") { pAdvance(toks, pos); break }
+    if (txt == ";") { pAdvance(toks, pos) }
+    else if (txt == "option") { pSkipStatement(toks, pos) }
+    else if (txt == "rpc") {
+      pAdvance(toks, pos)
+      val mName = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, "(")?
+      var cliStream = false
+      if (tokTextAt(toks, pos) == "stream") { pAdvance(toks, pos); cliStream = true }
+      val reqType = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, ")")?
+      val retKw = pExpectIdent(toks, pos)?
+      if (retKw != "returns") { return Err("expected 'returns' in rpc $mName, got '$retKw'") }
+      pExpectSym(toks, pos, "(")?
+      var srvStream = false
+      if (tokTextAt(toks, pos) == "stream") { pAdvance(toks, pos); srvStream = true }
+      val resType = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, ")")?
+      if (tokTextAt(toks, pos) == "{") {
+        pSkipBraces(toks, pos)
+        if (tokTextAt(toks, pos) == ";") { pAdvance(toks, pos) }
+      } else {
+        pExpectSym(toks, pos, ";")?
+      }
+      methods.push(ProtoRpcMethod(mName, reqType, resType, cliStream, srvStream))
+    } else {
+      return Err("unexpected token '$txt' in service $name")
+    }
+  }
+  services.push(ProtoServiceDef(name, methods))
+  Ok(true)
+}
+
+// Parse a proto3 `.proto` source string into a `ProtoFile` AST.
+fun parseProtoFile(protoSource: &String): Result<ProtoFile, String> {
+  val toks = tokenizeProto(protoSource)?
+  var pos = 0u64
+  var enums = Buf<ProtoEnumDef>()
+  var messages = Buf<ProtoMessageDef>()
+  var services = Buf<ProtoServiceDef>()
+  var imports = Buf<String>()
+  var syntax = "proto3"
+  var pkg = ""
+
+  for (step in 0u64 until 131072u64) {
+    if (tokKindAt(toks, pos) == ProtoTokKind.Eof) { break }
+    val txt = tokTextAt(toks, pos)
+    if (txt == ";") {
+      pAdvance(toks, pos)
+    } else if (txt == "syntax") {
+      pAdvance(toks, pos)
+      pExpectSym(toks, pos, "=")?
+      val sTok = pAdvance(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      syntax = sTok.text.share()
+    } else if (txt == "package") {
+      pAdvance(toks, pos)
+      pkg = pExpectIdent(toks, pos)?
+      pExpectSym(toks, pos, ";")?
+    } else if (txt == "import") {
+      pAdvance(toks, pos)
+      val nextImp = tokTextAt(toks, pos)
+      if (nextImp == "public" || nextImp == "weak") { pAdvance(toks, pos) }
+      val impTok = pAdvance(toks, pos)
+      pExpectSym(toks, pos, ";")?
+      imports.push(impTok.text.share())
+    } else if (txt == "option") {
+      pSkipStatement(toks, pos)
+    } else if (txt == "enum") {
+      pAdvance(toks, pos)
+      pParseEnum(toks, pos, enums, "")?
+    } else if (txt == "message") {
+      pAdvance(toks, pos)
+      pParseMessage(toks, pos, enums, messages, "", 32u64)?
+    } else if (txt == "service") {
+      pAdvance(toks, pos)
+      pParseService(toks, pos, services)?
+    } else {
+      return Err("unexpected top-level token '$txt' in .proto source")
+    }
+  }
+
+  Ok(ProtoFile(syntax, pkg, imports, enums, messages, services))
+}
+
+// ---- Naming & Type Mapping Helpers for CleverLang Codegen ---------------------------------
+
+private fun isCleverKeyword(s: &String): Bool =
+  s == "val" || s == "var" || s == "fun" || s == "data" || s == "enum" ||
+    s == "type" || s == "in" || s == "is" || s == "when" || s == "if" ||
+    s == "else" || s == "for" || s == "while" || s == "return" || s == "break" ||
+    s == "continue" || s == "true" || s == "false" || s == "null" || s == "this" ||
+    s == "mut" || s == "const" || s == "import" || s == "package" || s == "public" ||
+    s == "private" || s == "export" || s == "extern" || s == "unsafe" || s == "trait" ||
+    s == "impl" || s == "law" || s == "proof" || s == "requires" || s == "ensures" ||
+    s == "decreases" || s == "copy" || s == "share" || s == "len" || s == "inline"
+
+private fun toUpperAscii(c: U8): U8 =
+  if (c >= 97u8 && c <= 122u8) { c - 32u8 } else { c }
+
+private fun toLowerAscii(c: U8): U8 =
+  if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+private fun toPascalCase(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  var capNext = true
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 95u8 || c == 46u8 || c == 45u8) {
+      capNext = true
+    } else if (capNext) {
+      out.push(toUpperAscii(c))
+      capNext = false
+    } else {
+      out.push(c)
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun toCamelCase(s: &String): String {
+  val p = toPascalCase(s)
+  val b = p.utf8
+  if (b.len == 0u64) { return "field_" }
+  var out = Bytes.withCapacity(b.len + 1u64)
+  out.push(toLowerAscii(b[0]))
+  for (i in 1u64 until b.len) {
+    out.push(b[i])
+  }
+  val res = fromUtf8Lossy(out)
+  if (isCleverKeyword(res)) { "${res}_" } else { res }
+}
+
+private fun toScreamingSnake(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len * 2u64)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 46u8 || c == 45u8) {
+      out.push(95u8)
+    } else if (c >= 65u8 && c <= 90u8 && i > 0u64 && b[i - 1u64] >= 97u8 && b[i - 1u64] <= 122u8) {
+      out.push(95u8)
+      out.push(c)
+    } else {
+      out.push(toUpperAscii(c))
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun stripDotPrefix(typeName: &String): String {
+  val b = typeName.utf8
+  var lastDot = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 46u8) { lastDot = i }
+  }
+  if (lastDot < b.len) {
+    return fromUtf8Lossy(protoCopyRange(b, lastDot + 1u64, b.len))
+  }
+  typeName.share()
+}
+
+private fun isScalarProtoType(t: &String): Bool =
+  t == "double" || t == "float" || t == "int32" || t == "int64" ||
+    t == "uint32" || t == "uint64" || t == "sint32" || t == "sint64" ||
+    t == "fixed32" || t == "fixed64" || t == "sfixed32" || t == "sfixed64" ||
+    t == "bool" || t == "string" || t == "bytes"
+
+private fun isKnownEnum(pf: &ProtoFile, typeName: &String): Bool {
+  val simple = stripDotPrefix(typeName)
+  for (i in 0u64 until pf.enums.len) {
+    if (pf.enums[i].name == simple || pf.enums[i].name == typeName) { return true }
+  }
+  false
+}
+
+private fun resolveTypeName(pf: &ProtoFile, parentMsg: &String, rawType: &String): String {
+  if (isScalarProtoType(rawType)) { return rawType.share() }
+  if (parentMsg.utf8.len > 0u64) {
+    val nested = "${parentMsg}_${rawType}"
+    for (i in 0u64 until pf.messages.len) {
+      if (pf.messages[i].name == nested) { return nested }
+    }
+    for (i in 0u64 until pf.enums.len) {
+      if (pf.enums[i].name == nested) { return nested }
+    }
+  }
+  val b = rawType.utf8
+  var under = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    under.push(if (b[i] == 46u8) { 95u8 } else { b[i] })
+  }
+  val underStr = fromUtf8Lossy(under)
+  for (i in 0u64 until pf.messages.len) {
+    if (pf.messages[i].name == underStr) { return underStr }
+  }
+  for (i in 0u64 until pf.enums.len) {
+    if (pf.enums[i].name == underStr) { return underStr }
+  }
+  stripDotPrefix(rawType)
+}
+
+private fun scalarCleverType(t: &String): String {
+  if (t == "double") { return "F64" }
+  if (t == "float") { return "F32" }
+  if (t == "int32" || t == "sint32" || t == "sfixed32") { return "I32" }
+  if (t == "int64" || t == "sint64" || t == "sfixed64") { return "I64" }
+  if (t == "uint32" || t == "fixed32") { return "U32" }
+  if (t == "uint64" || t == "fixed64") { return "U64" }
+  if (t == "bool") { return "Bool" }
+  if (t == "string") { return "String" }
+  if (t == "bytes") { return "Bytes" }
+  t.share()
+}
+
+private fun scalarDefaultExpr(t: &String): String {
+  if (t == "double") { return "0.0" }
+  if (t == "float") { return "0.0f32" }
+  if (t == "int32" || t == "sint32" || t == "sfixed32") { return "0i32" }
+  if (t == "int64" || t == "sint64" || t == "sfixed64") { return "0i64" }
+  if (t == "uint32" || t == "fixed32") { return "0u32" }
+  if (t == "uint64" || t == "fixed64") { return "0u64" }
+  if (t == "bool") { return "false" }
+  if (t == "string") { return "\"\"" }
+  if (t == "bytes") { return "Bytes()" }
+  "null"
+}
+
+private fun scalarWriterMethod(t: &String): String {
+  if (t == "double") { return "writeDouble" }
+  if (t == "float") { return "writeFloat" }
+  if (t == "int32") { return "writeInt32" }
+  if (t == "int64") { return "writeInt64" }
+  if (t == "uint32") { return "writeUInt32" }
+  if (t == "uint64") { return "writeUInt64" }
+  if (t == "sint32") { return "writeSint32" }
+  if (t == "sint64") { return "writeSint64" }
+  if (t == "fixed32") { return "writeFixed32" }
+  if (t == "fixed64") { return "writeFixed64" }
+  if (t == "sfixed32") { return "writeSfixed32" }
+  if (t == "sfixed64") { return "writeSfixed64" }
+  if (t == "bool") { return "writeBool" }
+  if (t == "string") { return "writeString" }
+  if (t == "bytes") { return "writeBytes" }
+  "writeMessage"
+}
+
+private fun scalarReaderMethod(t: &String): String {
+  if (t == "double") { return "asDouble" }
+  if (t == "float") { return "asFloat" }
+  if (t == "int32") { return "asInt32" }
+  if (t == "int64") { return "asInt64" }
+  if (t == "uint32") { return "asUInt32" }
+  if (t == "uint64") { return "asUInt64" }
+  if (t == "sint32") { return "asSint32" }
+  if (t == "sint64") { return "asSint64" }
+  if (t == "fixed32") { return "asFixed32" }
+  if (t == "fixed64") { return "asFixed64" }
+  if (t == "sfixed32") { return "asSfixed32" }
+  if (t == "sfixed64") { return "asSfixed64" }
+  if (t == "bool") { return "asBool" }
+  if (t == "string") { return "asString" }
+  if (t == "bytes") { return "asBytes" }
+  "asBytes"
+}
+
+private fun isPackableVarintType(t: &String): Bool =
+  t == "int32" || t == "int64" || t == "uint32" || t == "uint64" ||
+    t == "sint32" || t == "sint64" || t == "bool"
+
+private fun emitVarintConvertExpr(t: &String, expr: &String): String {
+  if (t == "int32") { return "$expr.truncU32().truncI32()" }
+  if (t == "int64") { return "$expr.truncI64()" }
+  if (t == "uint32") { return "$expr.truncU32()" }
+  if (t == "uint64") { return expr.share() }
+  if (t == "sint32") { return "zigzagDecode32($expr.truncU32())" }
+  if (t == "sint64") { return "zigzagDecode64($expr)" }
+  if (t == "bool") { return "($expr != 0u64)" }
+  expr.share()
+}
+
+private fun emitNonDefaultCheck(t: &String, expr: &String): String {
+  if (t == "double") { return "$expr.toBits() != 0u64" }
+  if (t == "float") { return "$expr.toBits() != 0u32" }
+  if (t == "int32" || t == "sint32" || t == "sfixed32") { return "$expr != 0i32" }
+  if (t == "int64" || t == "sint64" || t == "sfixed64") { return "$expr != 0i64" }
+  if (t == "uint32" || t == "fixed32") { return "$expr != 0u32" }
+  if (t == "uint64" || t == "fixed64") { return "$expr != 0u64" }
+  if (t == "bool") { return expr.share() }
+  if (t == "string") { return "$expr.utf8.len > 0u64" }
+  if (t == "bytes") { return "$expr.len > 0u64" }
+  "true"
+}
+
+private fun sanitizePackageName(pkg: &String): String {
+  if (pkg.utf8.len == 0u64) { return "proto_gen" }
+  val b = pkg.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 46u8 || c == 45u8) { out.push(95u8) } else { out.push(toLowerAscii(c)) }
+  }
+  fromUtf8Lossy(out)
+}
+
+private fun addI32(sb: &mut StringBuilder, v: I32) {
+  if (v < 0i32) {
+    sb.add("-")
+    val pos = (0i64 - v.toI64()).truncU64()
+    sb.addU64(pos)
+  } else {
+    sb.addU64(v.truncU32().toU64())
+  }
+  sb.add("i32")
+}
+
+// ---- CleverLang Code Emitter --------------------------------------------------------------
+
+// Generate idiomatic CleverLang code from a proto3 schema with an explicit CleverLang `package` name.
+// Pass `cleverPkg = "-"` to omit the `package` declaration (e.g. for standalone scripts).
+fun generateCleverProtoForPackage(protoSource: &String, cleverPkg: &String): Result<String, String> {
+  val pf = parseProtoFile(protoSource)?
+  val omitPkg = cleverPkg == "-"
+  val pkgName = if (cleverPkg.utf8.len > 0u64) { cleverPkg.share() } else { sanitizePackageName(pf.pkg) }
+
+  var sb = stringBuilder()
+  if (!omitPkg) {
+    sb.add("package ")
+    sb.add(pkgName)
+    sb.add("\n\n")
+  }
+  sb.add("// Auto-generated by clever-protoc (clever-grpc v0.2.0)\n")
+  if (pf.pkg.utf8.len > 0u64) {
+    sb.add("// Proto package: ")
+    sb.add(pf.pkg)
+    sb.add("\n")
+  }
+  sb.add("\nimport clever_grpc.*\n\n")
+
+  // Emit generic optional scalar helpers (borrowed in-place, zero moves)
+  sb.add("private fun _pbOptString(w: &mut ProtoWriter, n: U32, v: &String?) { when (v) { is Some -> w.writeString(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptBytes(w: &mut ProtoWriter, n: U32, v: &Bytes?) { when (v) { is Some -> w.writeBytes(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptBool(w: &mut ProtoWriter, n: U32, v: &Bool?) { when (v) { is Some -> w.writeBool(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptInt32(w: &mut ProtoWriter, n: U32, v: &I32?) { when (v) { is Some -> w.writeInt32(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptInt64(w: &mut ProtoWriter, n: U32, v: &I64?) { when (v) { is Some -> w.writeInt64(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptUInt32(w: &mut ProtoWriter, n: U32, v: &U32?) { when (v) { is Some -> w.writeUInt32(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptUInt64(w: &mut ProtoWriter, n: U32, v: &U64?) { when (v) { is Some -> w.writeUInt64(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptSint32(w: &mut ProtoWriter, n: U32, v: &I32?) { when (v) { is Some -> w.writeSint32(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptSint64(w: &mut ProtoWriter, n: U32, v: &I64?) { when (v) { is Some -> w.writeSint64(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptFixed32(w: &mut ProtoWriter, n: U32, v: &U32?) { when (v) { is Some -> w.writeFixed32(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptFixed64(w: &mut ProtoWriter, n: U32, v: &U64?) { when (v) { is Some -> w.writeFixed64(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptSfixed32(w: &mut ProtoWriter, n: U32, v: &I32?) { when (v) { is Some -> w.writeSfixed32(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptSfixed64(w: &mut ProtoWriter, n: U32, v: &I64?) { when (v) { is Some -> w.writeSfixed64(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptFloat(w: &mut ProtoWriter, n: U32, v: &F32?) { when (v) { is Some -> w.writeFloat(n, v.value); is None -> {} } }\n")
+  sb.add("private fun _pbOptDouble(w: &mut ProtoWriter, n: U32, v: &F64?) { when (v) { is Some -> w.writeDouble(n, v.value); is None -> {} } }\n\n")
+
+  // 1. Emit Enums (wire-compatible I32 constants)
+  for (ei in 0u64 until pf.enums.len) {
+    val en = pf.enums[ei].share()
+    sb.add("// ---- enum ")
+    sb.add(en.name)
+    sb.add(" ----\n")
+    for (vi in 0u64 until en.values.len) {
+      val v = en.values[vi].share()
+      sb.add("const ")
+      sb.add(toScreamingSnake(en.name))
+      sb.add("_")
+      sb.add(v.name)
+      sb.add(": I32 = ")
+      addI32(sb, v.number)
+      sb.add("\n")
+    }
+    sb.add("\n")
+  }
+
+  // 2. Emit Messages (map entries, oneof enums + encoders, data struct, encodeProto, opt helper, decode*Proto)
+  for (mi in 0u64 until pf.messages.len) {
+    val msg = pf.messages[mi].share()
+
+    // 2a. Map entry structs
+    for (fi in 0u64 until msg.fields.len) {
+      val f = msg.fields[fi].share()
+      if (f.isMap) {
+        val entryName = "${msg.name}_${toPascalCase(f.name)}Entry"
+        val kT = resolveTypeName(pf, msg.name, f.mapKeyType)
+        val vT = resolveTypeName(pf, msg.name, f.mapValType)
+        val kClvr = if (isScalarProtoType(kT)) { scalarCleverType(kT) } else { "I32" }
+        val vClvr = if (isScalarProtoType(vT)) {
+          scalarCleverType(vT)
+        } else if (isKnownEnum(pf, vT)) {
+          "I32"
+        } else {
+          "${vT}?"
+        }
+        sb.add("data ")
+        sb.add(entryName)
+        sb.add("(val key: ")
+        sb.add(kClvr)
+        sb.add(", val value: ")
+        sb.add(vClvr)
+        sb.add(")\n\n")
+      }
+    }
+
+    // 2b. Oneof enums + borrowed encoder helpers
+    for (oi in 0u64 until msg.oneofs.len) {
+      val oo = msg.oneofs[oi].share()
+      val ooEnum = "${msg.name}_${toPascalCase(oo.name)}"
+      sb.add("enum ")
+      sb.add(ooEnum)
+      sb.add(" {\n  None")
+      for (fi in 0u64 until oo.fields.len) {
+        val f = oo.fields[fi].share()
+        val fT = resolveTypeName(pf, msg.name, f.fieldType)
+        val clvrT = if (isScalarProtoType(fT)) {
+          scalarCleverType(fT)
+        } else if (isKnownEnum(pf, fT)) {
+          "I32"
+        } else {
+          fT
+        }
+        sb.add(",\n  ")
+        sb.add(toPascalCase(f.name))
+        sb.add("(val value: ")
+        sb.add(clvrT)
+        sb.add(")")
+      }
+      sb.add("\n}\n\n")
+
+      sb.add("private fun _pbEncode_")
+      sb.add(ooEnum)
+      sb.add("(w: &mut ProtoWriter, v: &")
+      sb.add(ooEnum)
+      sb.add(") {\n  when (v) {\n    is ")
+      sb.add(ooEnum)
+      sb.add(".None -> {}\n")
+      for (fi in 0u64 until oo.fields.len) {
+        val f = oo.fields[fi].share()
+        val rt = resolveTypeName(pf, msg.name, f.fieldType)
+        val vName = toPascalCase(f.name)
+        sb.add("    is ")
+        sb.add(ooEnum)
+        sb.add(".")
+        sb.add(vName)
+        sb.add(" -> w.")
+        if (isScalarProtoType(rt)) {
+          sb.add(scalarWriterMethod(rt))
+          sb.add("(")
+          sb.addU64(f.fieldNum.toU64())
+          sb.add("u32, v.value)\n")
+        } else if (isKnownEnum(pf, rt)) {
+          sb.add("writeInt32(")
+          sb.addU64(f.fieldNum.toU64())
+          sb.add("u32, v.value)\n")
+        } else {
+          sb.add("writeMessage(")
+          sb.addU64(f.fieldNum.toU64())
+          sb.add("u32, v.value.encodeProto())\n")
+        }
+      }
+      sb.add("  }\n}\n\n")
+    }
+
+    // 2c. Message `data` declaration
+    val totalMembers = msg.fields.len + msg.oneofs.len
+    if (totalMembers == 0u64) {
+      sb.add("data ")
+      sb.add(msg.name)
+      sb.add("(val _empty: Bool)\n\n")
+    } else {
+      sb.add("data ")
+      sb.add(msg.name)
+      sb.add("(\n")
+      var memberIdx = 0u64
+      for (fi in 0u64 until msg.fields.len) {
+        val f = msg.fields[fi].share()
+        val fname = toCamelCase(f.name)
+        val fTypeStr = if (f.isMap) {
+          "Buf<${msg.name}_${toPascalCase(f.name)}Entry>"
+        } else {
+          val rt = resolveTypeName(pf, msg.name, f.fieldType)
+          val baseT = if (isScalarProtoType(rt)) {
+            scalarCleverType(rt)
+          } else if (isKnownEnum(pf, rt)) {
+            "I32"
+          } else {
+            rt.share()
+          }
+          if (f.isRepeated) {
+            "Buf<$baseT>"
+          } else if (f.isOptional || (!isScalarProtoType(rt) && !isKnownEnum(pf, rt))) {
+            "$baseT?"
+          } else {
+            baseT
+          }
+        }
+        sb.add("  val ")
+        sb.add(fname)
+        sb.add(": ")
+        sb.add(fTypeStr)
+        memberIdx = memberIdx + 1u64
+        if (memberIdx < totalMembers) { sb.add(",") }
+        sb.add("\n")
+      }
+      for (oi in 0u64 until msg.oneofs.len) {
+        val oo = msg.oneofs[oi].share()
+        val ooName = toCamelCase(oo.name)
+        val ooEnum = "${msg.name}_${toPascalCase(oo.name)}"
+        sb.add("  val ")
+        sb.add(ooName)
+        sb.add(": ")
+        sb.add(ooEnum)
+        memberIdx = memberIdx + 1u64
+        if (memberIdx < totalMembers) { sb.add(",") }
+        sb.add("\n")
+      }
+      sb.add(")\n\n")
+    }
+
+    // 2d. `Message.encodeProto(&this): Bytes`
+    sb.add("fun ")
+    sb.add(msg.name)
+    sb.add(".encodeProto(&this): Bytes {\n")
+    if (totalMembers == 0u64) {
+      sb.add("  Bytes()\n}\n\n")
+    } else {
+      sb.add("  var w = protoWriter()\n")
+      for (fi in 0u64 until msg.fields.len) {
+        val f = msg.fields[fi].share()
+        val fname = toCamelCase(f.name)
+        if (f.isMap) {
+          val kT = resolveTypeName(pf, msg.name, f.mapKeyType)
+          val vT = resolveTypeName(pf, msg.name, f.mapValType)
+          sb.add("  for (i in 0u64 until this.")
+          sb.add(fname)
+          sb.add(".len) {\n    var mw = protoWriter()\n    mw.")
+          sb.add(scalarWriterMethod(kT))
+          sb.add("(1u32, this.")
+          sb.add(fname)
+          sb.add("[i].key)\n")
+          if (isScalarProtoType(vT)) {
+            sb.add("    mw.")
+            sb.add(scalarWriterMethod(vT))
+            sb.add("(2u32, this.")
+            sb.add(fname)
+            sb.add("[i].value)\n")
+          } else if (isKnownEnum(pf, vT)) {
+            sb.add("    mw.writeInt32(2u32, this.")
+            sb.add(fname)
+            sb.add("[i].value)\n")
+          } else {
+            sb.add("    _pbOptMsg_")
+            sb.add(vT)
+            sb.add("(mw, 2u32, this.")
+            sb.add(fname)
+            sb.add("[i].value)\n")
+          }
+          sb.add("    w.writeMessage(")
+          sb.addU64(f.fieldNum.toU64())
+          sb.add("u32, mw.finish())\n  }\n")
+        } else {
+          val rt = resolveTypeName(pf, msg.name, f.fieldType)
+          if (f.isRepeated) {
+            sb.add("  for (i in 0u64 until this.")
+            sb.add(fname)
+            sb.add(".len) {\n")
+            if (isScalarProtoType(rt)) {
+              sb.add("    w.")
+              sb.add(scalarWriterMethod(rt))
+              sb.add("(")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add("[i])\n")
+            } else if (isKnownEnum(pf, rt)) {
+              sb.add("    w.writeInt32(")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add("[i])\n")
+            } else {
+              sb.add("    w.writeMessage(")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add("[i].encodeProto())\n")
+            }
+            sb.add("  }\n")
+          } else if (isScalarProtoType(rt)) {
+            if (f.isOptional) {
+              val helperSuffix = if (rt == "string") { "String" }
+                else if (rt == "bytes") { "Bytes" }
+                else if (rt == "bool") { "Bool" }
+                else if (rt == "int32") { "Int32" }
+                else if (rt == "int64") { "Int64" }
+                else if (rt == "uint32") { "UInt32" }
+                else if (rt == "uint64") { "UInt64" }
+                else if (rt == "sint32") { "Sint32" }
+                else if (rt == "sint64") { "Sint64" }
+                else if (rt == "fixed32") { "Fixed32" }
+                else if (rt == "fixed64") { "Fixed64" }
+                else if (rt == "sfixed32") { "Sfixed32" }
+                else if (rt == "sfixed64") { "Sfixed64" }
+                else if (rt == "float") { "Float" }
+                else { "Double" }
+              sb.add("  _pbOpt")
+              sb.add(helperSuffix)
+              sb.add("(w, ")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add(")\n")
+            } else {
+              sb.add("  if (")
+              sb.add(emitNonDefaultCheck(rt, "this.$fname"))
+              sb.add(") { w.")
+              sb.add(scalarWriterMethod(rt))
+              sb.add("(")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add(") }\n")
+            }
+          } else if (isKnownEnum(pf, rt)) {
+            if (f.isOptional) {
+              sb.add("  _pbOptInt32(w, ")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add(")\n")
+            } else {
+              sb.add("  if (this.")
+              sb.add(fname)
+              sb.add(" != 0i32) { w.writeInt32(")
+              sb.addU64(f.fieldNum.toU64())
+              sb.add("u32, this.")
+              sb.add(fname)
+              sb.add(") }\n")
+            }
+          } else {
+            sb.add("  _pbOptMsg_")
+            sb.add(rt)
+            sb.add("(w, ")
+            sb.addU64(f.fieldNum.toU64())
+            sb.add("u32, this.")
+            sb.add(fname)
+            sb.add(")\n")
+          }
+        }
+      }
+      for (oi in 0u64 until msg.oneofs.len) {
+        val oo = msg.oneofs[oi].share()
+        val ooName = toCamelCase(oo.name)
+        val ooEnum = "${msg.name}_${toPascalCase(oo.name)}"
+        sb.add("  _pbEncode_")
+        sb.add(ooEnum)
+        sb.add("(w, this.")
+        sb.add(ooName)
+        sb.add(")\n")
+      }
+      sb.add("  w.finish()\n}\n\n")
+    }
+
+    // Borrowed optional-submessage encoder helper for this message
+    sb.add("private fun _pbOptMsg_")
+    sb.add(msg.name)
+    sb.add("(w: &mut ProtoWriter, fieldNum: U32, opt: &")
+    sb.add(msg.name)
+    sb.add("?) {\n  when (opt) {\n    is Some -> w.writeMessage(fieldNum, opt.value.encodeProto())\n    is None -> {}\n  }\n}\n\n")
+
+    // 2e. `decode<Msg>Proto(_protoBytes: &Bytes): Result<Msg, String>`
+    sb.add("fun decode")
+    sb.add(msg.name)
+    sb.add("Proto(_protoBytes: &Bytes): Result<")
+    sb.add(msg.name)
+    sb.add(", String> {\n")
+    if (totalMembers == 0u64) {
+      sb.add("  Ok(")
+      sb.add(msg.name)
+      sb.add("(false))\n}\n\n")
+    } else {
+      for (fi in 0u64 until msg.fields.len) {
+        val f = msg.fields[fi].share()
+        val fname = toCamelCase(f.name)
+        if (f.isMap) {
+          sb.add("  var ")
+          sb.add(fname)
+          sb.add(" = Buf<")
+          sb.add(msg.name)
+          sb.add("_")
+          sb.add(toPascalCase(f.name))
+          sb.add("Entry>()\n")
+        } else {
+          val rt = resolveTypeName(pf, msg.name, f.fieldType)
+          val baseT = if (isScalarProtoType(rt)) {
+            scalarCleverType(rt)
+          } else if (isKnownEnum(pf, rt)) {
+            "I32"
+          } else {
+            rt.share()
+          }
+          if (f.isRepeated) {
+            sb.add("  var ")
+            sb.add(fname)
+            sb.add(" = Buf<")
+            sb.add(baseT)
+            sb.add(">()\n")
+          } else if (f.isOptional || (!isScalarProtoType(rt) && !isKnownEnum(pf, rt))) {
+            sb.add("  var ")
+            sb.add(fname)
+            sb.add(": ")
+            sb.add(baseT)
+            sb.add("? = null\n")
+          } else if (isKnownEnum(pf, rt)) {
+            sb.add("  var ")
+            sb.add(fname)
+            sb.add(": I32 = 0i32\n")
+          } else {
+            sb.add("  var ")
+            sb.add(fname)
+            sb.add(": ")
+            sb.add(baseT)
+            sb.add(" = ")
+            sb.add(scalarDefaultExpr(rt))
+            sb.add("\n")
+          }
+        }
+      }
+      for (oi in 0u64 until msg.oneofs.len) {
+        val oo = msg.oneofs[oi].share()
+        val ooName = toCamelCase(oo.name)
+        val ooEnum = "${msg.name}_${toPascalCase(oo.name)}"
+        sb.add("  var ")
+        sb.add(ooName)
+        sb.add(": ")
+        sb.add(ooEnum)
+        sb.add(" = ")
+        sb.add(ooEnum)
+        sb.add(".None\n")
+      }
+
+      sb.add("  var r = protoReader(_protoBytes)\n")
+      sb.add("  for (step in 0u64 until _protoBytes.len + 1u64) {\n")
+      sb.add("    val nxt = r.nextField()\n")
+      sb.add("    when (nxt) {\n")
+      sb.add("      is ProtoFieldResult.End -> break\n")
+      sb.add("      is ProtoFieldResult.Error -> return Err(nxt.reason.share())\n")
+      sb.add("      is ProtoFieldResult.Field -> {\n")
+      sb.add("        val f = nxt.field.share()\n")
+
+      var firstBranch = true
+      for (fi in 0u64 until msg.fields.len) {
+        val f = msg.fields[fi].share()
+        val fname = toCamelCase(f.name)
+        sb.add(if (firstBranch) { "        if (f.fieldNum == " } else { "        else if (f.fieldNum == " })
+        firstBranch = false
+        sb.addU64(f.fieldNum.toU64())
+        sb.add("u32) {\n")
+        if (f.isMap) {
+          val entryName = "${msg.name}_${toPascalCase(f.name)}Entry"
+          val kT = resolveTypeName(pf, msg.name, f.mapKeyType)
+          val vT = resolveTypeName(pf, msg.name, f.mapValType)
+          val kClvr = if (isScalarProtoType(kT)) { scalarCleverType(kT) } else { "I32" }
+          val kDef = if (isScalarProtoType(kT)) { scalarDefaultExpr(kT) } else { "0i32" }
+          val vClvr = if (isScalarProtoType(vT)) { scalarCleverType(vT) } else if (isKnownEnum(pf, vT)) { "I32" } else { "${vT}?" }
+          val vDef = if (isScalarProtoType(vT)) { scalarDefaultExpr(vT) } else if (isKnownEnum(pf, vT)) { "0i32" } else { "null" }
+          sb.add("          val eb = f.asBytes()?\n")
+          sb.add("          var er = protoReader(eb)\n")
+          sb.add("          var mk: ")
+          sb.add(kClvr)
+          sb.add(" = ")
+          sb.add(kDef)
+          sb.add("\n          var mv: ")
+          sb.add(vClvr)
+          sb.add(" = ")
+          sb.add(vDef)
+          sb.add("\n          for (es in 0u64 until eb.len + 1u64) {\n")
+          sb.add("            val en = er.nextField()\n")
+          sb.add("            when (en) {\n")
+          sb.add("              is ProtoFieldResult.End -> break\n")
+          sb.add("              is ProtoFieldResult.Error -> return Err(en.reason.share())\n")
+          sb.add("              is ProtoFieldResult.Field -> {\n")
+          sb.add("                val ef = en.field.share()\n")
+          sb.add("                if (ef.fieldNum == 1u32) { mk = ef.")
+          sb.add(scalarReaderMethod(kT))
+          sb.add("()? }\n")
+          sb.add("                else if (ef.fieldNum == 2u32) { mv = ")
+          if (isScalarProtoType(vT)) {
+            sb.add("ef.")
+            sb.add(scalarReaderMethod(vT))
+            sb.add("()?")
+          } else if (isKnownEnum(pf, vT)) {
+            sb.add("ef.asInt32()?")
+          } else {
+            sb.add("decode")
+            sb.add(vT)
+            sb.add("Proto(ef.asBytes()?)?")
+          }
+          sb.add(" }\n")
+          sb.add("              }\n            }\n          }\n")
+          sb.add("          ")
+          sb.add(fname)
+          sb.add(".push(")
+          sb.add(entryName)
+          sb.add("(mk, mv))\n")
+        } else {
+          val rt = resolveTypeName(pf, msg.name, f.fieldType)
+          if (f.isRepeated) {
+            if (isPackableVarintType(rt) || isKnownEnum(pf, rt)) {
+              sb.add("          if (f.wireType == WIRE_LEN) {\n")
+              sb.add("            val pv = f.asPackedVarints()?\n")
+              sb.add("            for (pi in 0u64 until pv.len) { ")
+              sb.add(fname)
+              sb.add(".push(")
+              val convT = if (isKnownEnum(pf, rt)) { "int32" } else { rt.share() }
+              sb.add(emitVarintConvertExpr(convT, "pv[pi]"))
+              sb.add(") }\n")
+              sb.add("          } else {\n            ")
+              sb.add(fname)
+              sb.add(".push(f.")
+              sb.add(if (isKnownEnum(pf, rt)) { "asInt32" } else { scalarReaderMethod(rt) })
+              sb.add("()?)\n          }\n")
+            } else if (isScalarProtoType(rt)) {
+              sb.add("          ")
+              sb.add(fname)
+              sb.add(".push(f.")
+              sb.add(scalarReaderMethod(rt))
+              sb.add("()?)\n")
+            } else {
+              sb.add("          ")
+              sb.add(fname)
+              sb.add(".push(decode")
+              sb.add(rt)
+              sb.add("Proto(f.asBytes()?)?)\n")
+            }
+          } else if (isScalarProtoType(rt)) {
+            sb.add("          ")
+            sb.add(fname)
+            sb.add(" = f.")
+            sb.add(scalarReaderMethod(rt))
+            sb.add("()?\n")
+          } else if (isKnownEnum(pf, rt)) {
+            sb.add("          ")
+            sb.add(fname)
+            sb.add(" = f.asInt32()?\n")
+          } else {
+            sb.add("          ")
+            sb.add(fname)
+            sb.add(" = decode")
+            sb.add(rt)
+            sb.add("Proto(f.asBytes()?)?\n")
+          }
+        }
+        sb.add("        }\n")
+      }
+
+      for (oi in 0u64 until msg.oneofs.len) {
+        val oo = msg.oneofs[oi].share()
+        val ooName = toCamelCase(oo.name)
+        val ooEnum = "${msg.name}_${toPascalCase(oo.name)}"
+        for (fi in 0u64 until oo.fields.len) {
+          val f = oo.fields[fi].share()
+          val rt = resolveTypeName(pf, msg.name, f.fieldType)
+          val vName = toPascalCase(f.name)
+          sb.add(if (firstBranch) { "        if (f.fieldNum == " } else { "        else if (f.fieldNum == " })
+          firstBranch = false
+          sb.addU64(f.fieldNum.toU64())
+          sb.add("u32) {\n          ")
+          sb.add(ooName)
+          sb.add(" = ")
+          sb.add(ooEnum)
+          sb.add(".")
+          sb.add(vName)
+          sb.add("(")
+          if (isScalarProtoType(rt)) {
+            sb.add("f.")
+            sb.add(scalarReaderMethod(rt))
+            sb.add("()?")
+          } else if (isKnownEnum(pf, rt)) {
+            sb.add("f.asInt32()?")
+          } else {
+            sb.add("decode")
+            sb.add(rt)
+            sb.add("Proto(f.asBytes()?)?")
+          }
+          sb.add(")\n        }\n")
+        }
+      }
+
+      sb.add("      }\n    }\n  }\n  Ok(")
+      sb.add(msg.name)
+      sb.add("(")
+      var argIdx = 0u64
+      for (fi in 0u64 until msg.fields.len) {
+        sb.add(toCamelCase(msg.fields[fi].name))
+        argIdx = argIdx + 1u64
+        if (argIdx < totalMembers) { sb.add(", ") }
+      }
+      for (oi in 0u64 until msg.oneofs.len) {
+        sb.add(toCamelCase(msg.oneofs[oi].name))
+        argIdx = argIdx + 1u64
+        if (argIdx < totalMembers) { sb.add(", ") }
+      }
+      sb.add("))\n}\n\n")
+    }
+  }
+
+  // 3. Emit Service path constants & typed client stub wrappers
+  for (si in 0u64 until pf.services.len) {
+    val svc = pf.services[si].share()
+    val fullSvc = if (pf.pkg.utf8.len > 0u64) { "${pf.pkg}.${svc.name}" } else { svc.name.share() }
+    val svcConst = toScreamingSnake(svc.name)
+    val svcPrefix = toCamelCase(svc.name)
+
+    sb.add("// ---- service ")
+    sb.add(fullSvc)
+    sb.add(" ----\n")
+    sb.add("const ")
+    sb.add(svcConst)
+    sb.add("_SERVICE: String = \"")
+    sb.add(fullSvc)
+    sb.add("\"\n")
+
+    for (ri in 0u64 until svc.methods.len) {
+      val m = svc.methods[ri].share()
+      val mConst = toScreamingSnake(m.name)
+      sb.add("const ")
+      sb.add(svcConst)
+      sb.add("_")
+      sb.add(mConst)
+      sb.add("_PATH: String = \"/")
+      sb.add(fullSvc)
+      sb.add("/")
+      sb.add(m.name)
+      sb.add("\"\n")
+    }
+    sb.add("\n")
+
+    for (ri in 0u64 until svc.methods.len) {
+      val m = svc.methods[ri].share()
+      val reqT = resolveTypeName(pf, "", m.reqType)
+      val resT = resolveTypeName(pf, "", m.resType)
+      val fnBase = "${svcPrefix}${toPascalCase(m.name)}"
+
+      if (!m.clientStreaming && !m.serverStreaming) {
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("H2(conn: &mut H2Conn, net: &mut Net, req: &")
+        sb.add(reqT)
+        sb.add(", meta: &GrpcMetadata): Result<")
+        sb.add(resT)
+        sb.add(", GrpcStatus> {\n")
+        sb.add("  val resp = conn.unaryCall(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", req.encodeProto(), meta)?\n")
+        sb.add("  val dec = decode")
+        sb.add(resT)
+        sb.add("Proto(resp.payload)\n")
+        sb.add("  if (dec is Err) { return Err(GrpcStatus(GRPC_INTERNAL, dec.error.share())) }\n")
+        sb.add("  Ok(dec!!)\n}\n\n")
+
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("Web(client: &mut GrpcWebClient, net: &mut Net, req: &")
+        sb.add(reqT)
+        sb.add(", meta: &GrpcMetadata): Result<")
+        sb.add(resT)
+        sb.add(", GrpcStatus> {\n")
+        sb.add("  val resp = client.unaryCall(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", req.encodeProto(), meta)?\n")
+        sb.add("  val dec = decode")
+        sb.add(resT)
+        sb.add("Proto(resp.payload)\n")
+        sb.add("  if (dec is Err) { return Err(GrpcStatus(GRPC_INTERNAL, dec.error.share())) }\n")
+        sb.add("  Ok(dec!!)\n}\n\n")
+      } else if (!m.clientStreaming && m.serverStreaming) {
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("H2(conn: &mut H2Conn, net: &mut Net, req: &")
+        sb.add(reqT)
+        sb.add(", meta: &GrpcMetadata): Result<GrpcServerStream, GrpcStatus> =\n")
+        sb.add("  conn.openServerStream(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", req.encodeProto(), meta)\n\n")
+
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("Web(client: &mut GrpcWebClient, net: &mut Net, req: &")
+        sb.add(reqT)
+        sb.add(", meta: &GrpcMetadata): Result<GrpcWebServerStream, GrpcStatus> =\n")
+        sb.add("  client.serverStreamCall(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", req.encodeProto(), meta)\n\n")
+      } else if (m.clientStreaming && !m.serverStreaming) {
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("H2(conn: &mut H2Conn, net: &mut Net, meta: &GrpcMetadata): Result<GrpcClientStream, GrpcStatus> =\n")
+        sb.add("  conn.openClientStream(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", meta)\n\n")
+      } else {
+        sb.add("fun ")
+        sb.add(fnBase)
+        sb.add("H2(conn: &mut H2Conn, net: &mut Net, meta: &GrpcMetadata): Result<GrpcBidiStream, GrpcStatus> =\n")
+        sb.add("  conn.openBidiStream(net, ")
+        sb.add(svcConst)
+        sb.add("_SERVICE, \"")
+        sb.add(m.name)
+        sb.add("\", meta)\n\n")
+      }
+    }
+  }
+
+  Ok(sb.build())
+}
+
+// Generate idiomatic CleverLang code from a proto3 `.proto` source string.
+fun generateCleverProto(protoSource: &String): Result<String, String> =
+  generateCleverProtoForPackage(protoSource, "")

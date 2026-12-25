@@ -9,11 +9,11 @@ import clever_grpc.*
 //   3. gRPC error status code & percent-encoded `grpc-message` propagation
 //   4. CORS preflight HTTP `OPTIONS` handling (`tonic-web` / browser compatible)
 
-private fun fail(out: &mut Out, msg: &String): U64 {
+private fun fail(out: &mut Out, msg: &String): U8 {
   out.write(b"FAIL: ")
   out.write(msg.utf8)
   out.write(b"\n")
-  1u64
+  1u8
 }
 
 private fun pass(out: &mut Out, msg: &String) {
@@ -165,7 +165,7 @@ private fun decodeEchoReply(payload: &Bytes): Result<EchoReply, String> {
   Ok(EchoReply(greeting, adjusted, doubled, sumIds))
 }
 
-private fun runSingleProcessLoopback(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
+private fun runSingleProcessLoopback(net: &mut Net, rng: &mut Rng, out: &mut Out): U8 {
   // 1. Start gRPC-Web server on loopback ephemeral port
   val srvRes = grpcWebListen(net, "127.0.0.1", 0u64)
   var srv = when (srvRes) {
@@ -341,10 +341,10 @@ private fun runSingleProcessLoopback(net: &mut Net, rng: &mut Rng, out: &mut Out
   cli.close(net)
   srv.close(net)
   pass(out, "ALL CLEVER-GRPC LOOPBACK TESTS PASSED")
-  0u64
+  0u8
 }
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var out = io.out

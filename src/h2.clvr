@@ -1,0 +1,1387 @@
+package clever_grpc
+
+import std.strings.{fromUtf8Lossy, parseU64, stringBuilder}
+
+// Full HTTP/2 Connection & Multiplexed gRPC Streaming (RFC 9113 + gRPC over HTTP/2):
+// - Client & Server connection preface ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+// - SETTINGS / SETTINGS ACK, PING / PING ACK, WINDOW_UPDATE, RST_STREAM, GOAWAY, CONTINUATION
+// - Full HPACK header/trailer compression & decompression (via hpack.clvr)
+// - Gzip message compression & decompression (via compress.clvr, `grpc-encoding: gzip`)
+// - Multiplexed odd client stream IDs (1, 3, 5, ...)
+// - All 4 gRPC RPC patterns:
+//     1. Unary (`H2Conn.unaryCall`, plus split `sendUnary` / `recvUnary`)
+//     2. Server-Streaming (`GrpcServerStream`)
+//     3. Client-Streaming (`GrpcClientStream`)
+//     4. Bidirectional Streaming (`GrpcBidiStream`)
+
+const CONTENT_TYPE_GRPC: String = "application/grpc"
+
+// RFC 9113 §6.5.2 Settings Identifiers
+const H2_SETTINGS_HEADER_TABLE_SIZE: U16 = 0x01u16
+const H2_SETTINGS_ENABLE_PUSH: U16 = 0x02u16
+const H2_SETTINGS_MAX_CONCURRENT_STREAMS: U16 = 0x03u16
+const H2_SETTINGS_INITIAL_WINDOW_SIZE: U16 = 0x04u16
+const H2_SETTINGS_MAX_FRAME_SIZE: U16 = 0x05u16
+const H2_SETTINGS_MAX_HEADER_LIST_SIZE: U16 = 0x06u16
+
+// RFC 9113 §7 Error Codes
+const H2_ERR_NO_ERROR: U32 = 0x00u32
+const H2_ERR_PROTOCOL_ERROR: U32 = 0x01u32
+const H2_ERR_INTERNAL_ERROR: U32 = 0x02u32
+const H2_ERR_FLOW_CONTROL_ERROR: U32 = 0x03u32
+const H2_ERR_SETTINGS_TIMEOUT: U32 = 0x04u32
+const H2_ERR_STREAM_CLOSED: U32 = 0x05u32
+const H2_ERR_FRAME_SIZE_ERROR: U32 = 0x06u32
+const H2_ERR_REFUSED_STREAM: U32 = 0x07u32
+const H2_ERR_CANCEL: U32 = 0x08u32
+const H2_ERR_COMPRESSION_ERROR: U32 = 0x09u32
+const H2_ERR_ENHANCE_YOUR_CALM: U32 = 0x0bu32
+
+private const H2_DEFAULT_WINDOW: I64 = 65535i64
+private const H2_DEFAULT_MAX_FRAME: U32 = 16384u32
+private const H2_TARGET_WINDOW: U32 = 1048576u32
+
+// ---- Stream Read Helpers on GrpcStream ----------------------------------------------------
+
+private fun h2ConsumeRxPrefix(stream: &mut GrpcStream, n: U64): Bytes {
+  val avail = if (stream.rxBuf.len > stream.rxPos) { stream.rxBuf.len - stream.rxPos } else { 0u64 }
+  val take = if (n <= avail) { n } else { avail }
+  val out = protoCopyRange(stream.rxBuf, stream.rxPos, stream.rxPos + take)
+  val newPos = stream.rxPos + take
+  if (newPos >= stream.rxBuf.len) {
+    stream = stream.copy(rxBuf = Bytes(), rxPos = 0u64)
+  } else {
+    stream = stream.copy(rxPos = newPos)
+  }
+  out
+}
+
+private fun h2ReadExact(stream: &mut GrpcStream, net: &mut Net, want: U64, timeoutMs: U64): Result<Bytes, String> {
+  if (want == 0u64) { return Ok(Bytes()) }
+  for (step in 0u64 until 1048576u64) {
+    val avail = if (stream.rxBuf.len > stream.rxPos) { stream.rxBuf.len - stream.rxPos } else { 0u64 }
+    if (avail >= want) {
+      return Ok(h2ConsumeRxPrefix(stream, want))
+    }
+    val got = stream.readIntoRx(net, timeoutMs)?
+    if (got == 0u64) {
+      return Err("unexpected EOF on HTTP/2 stream (wanted $want bytes, had $avail)")
+    }
+  }
+  Err("exceeded read iterations on HTTP/2 stream")
+}
+
+// ---- Per-Stream Multiplexing State --------------------------------------------------------
+
+data H2StreamState(
+  val streamId: U32,
+  val headers: Buf<HpackHeader>,
+  val trailers: Buf<HpackHeader>,
+  val headersDone: Bool,
+  val accepted: Bool,
+  val dataBuf: Bytes,
+  val dataPos: U64,
+  val remoteEndStream: Bool,
+  val localEndStream: Bool,
+  val isReset: Bool,
+  val resetCode: U32,
+  val sendWindow: I64,
+  val recvWindow: I64,
+  val peerEncoding: String
+)
+
+private fun newH2StreamState(streamId: U32, peerInitWin: U32): H2StreamState =
+  H2StreamState(
+    streamId,
+    Buf<HpackHeader>(),
+    Buf<HpackHeader>(),
+    false,
+    false,
+    Bytes(),
+    0u64,
+    false,
+    false,
+    false,
+    0u32,
+    peerInitWin.toI64(),
+    H2_TARGET_WINDOW.toI64(),
+    ""
+  )
+
+private fun cloneHpackHeaders(src: &Buf<HpackHeader>): Buf<HpackHeader> {
+  var out = Buf<HpackHeader>()
+  for (i in 0u64 until src.len) {
+    out.push(src[i].clone())
+  }
+  out
+}
+
+fun H2StreamState.clone(&this): H2StreamState =
+  H2StreamState(
+    this.streamId,
+    cloneHpackHeaders(this.headers),
+    cloneHpackHeaders(this.trailers),
+    this.headersDone,
+    this.accepted,
+    protoCopyRange(this.dataBuf, 0u64, this.dataBuf.len),
+    this.dataPos,
+    this.remoteEndStream,
+    this.localEndStream,
+    this.isReset,
+    this.resetCode,
+    this.sendWindow,
+    this.recvWindow,
+    this.peerEncoding.share()
+  )
+
+private fun h2CloneStreams(src: &Buf<H2StreamState>): Buf<H2StreamState> {
+  var out = Buf<H2StreamState>()
+  for (i in 0u64 until src.len) {
+    out.push(src[i].clone())
+  }
+  out
+}
+
+// ---- HTTP/2 Connection (`H2Conn`) ---------------------------------------------------------
+
+data H2Conn(
+  val isClient: Bool,
+  val endpoint: GrpcUrl,
+  val stream: GrpcStream,
+  val timeoutMs: U64,
+  val hpackEnc: HpackEncoder,
+  val hpackDec: HpackDecoder,
+  val nextStreamId: U32,
+  val maxFrameSize: U32,
+  val connSendWindow: I64,
+  val connRecvWindow: I64,
+  val peerInitialWindowSize: U32,
+  val streams: Buf<H2StreamState>,
+  val settingsAcked: Bool,
+  val goawayReceived: Bool,
+  val goawayLastStreamId: U32,
+  val goawayErrorCode: U32,
+  val useGzip: Bool,
+  val defaultHeaders: GrpcMetadata
+)
+
+private fun h2WithStream(c: &H2Conn, st: GrpcStream): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), st, c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithStreams(c: &H2Conn, streams: Buf<H2StreamState>): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    streams, c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithHpackEnc(c: &H2Conn, enc: HpackEncoder): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    enc, c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithHpackDec(c: &H2Conn, dec: HpackDecoder): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), dec, c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithSettings(c: &H2Conn, enc: HpackEncoder, maxFrame: U32, peerInitWin: U32): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    enc, c.hpackDec.clone(), c.nextStreamId, maxFrame,
+    c.connSendWindow, c.connRecvWindow, peerInitWin,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithSettingsAcked(c: &H2Conn, acked: Bool): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), acked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithConnSendWindow(c: &H2Conn, win: I64): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    win, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithGoaway(c: &H2Conn, lastSid: U32, errCode: U32): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), c.nextStreamId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, true,
+    lastSid, errCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2WithNextStreamId(c: &H2Conn, nextId: U32): H2Conn =
+  H2Conn(
+    c.isClient, c.endpoint.clone(), c.stream.share(), c.timeoutMs,
+    c.hpackEnc.clone(), c.hpackDec.clone(), nextId, c.maxFrameSize,
+    c.connSendWindow, c.connRecvWindow, c.peerInitialWindowSize,
+    h2CloneStreams(c.streams), c.settingsAcked, c.goawayReceived,
+    c.goawayLastStreamId, c.goawayErrorCode, c.useGzip, c.defaultHeaders.clone()
+  )
+
+private fun h2StartsWithColon(s: &String): Bool {
+  val b = s.utf8
+  b.len > 0u64 && b[0] == 58u8
+}
+
+private fun h2FindHeader(list: &Buf<HpackHeader>, key: &String): String? {
+  val norm = asciiLower(key)
+  for (i in 0u64 until list.len) {
+    if (list[i].name == norm) {
+      return list[i].value.share()
+    }
+  }
+  null
+}
+
+private fun h2HeadersToMetadata(list: &Buf<HpackHeader>): GrpcMetadata {
+  var m = emptyMetadata()
+  for (i in 0u64 until list.len) {
+    val k = list[i].name.share()
+    if (k.utf8.len > 0u64 && !h2StartsWithColon(k)) {
+      m.insert(k, list[i].value)
+    }
+  }
+  m
+}
+
+private fun h2FindStreamIdx(streams: &Buf<H2StreamState>, streamId: U32): U64 {
+  for (i in 0u64 until streams.len) {
+    if (streams[i].streamId == streamId) { return i }
+  }
+  streams.len
+}
+
+private fun h2DefaultSettings(): H2Frame {
+  var s = Buf<H2Setting>()
+  s.push(H2Setting(H2_SETTINGS_ENABLE_PUSH, 0u32))
+  s.push(H2Setting(H2_SETTINGS_MAX_CONCURRENT_STREAMS, 128u32))
+  s.push(H2Setting(H2_SETTINGS_INITIAL_WINDOW_SIZE, H2_TARGET_WINDOW))
+  s.push(H2Setting(H2_SETTINGS_MAX_FRAME_SIZE, H2_DEFAULT_MAX_FRAME))
+  h2SettingsFrame(s)
+}
+
+private fun h2BuildAuthority(ep: &GrpcUrl): String {
+  val isDefault = (!ep.isTls && ep.port == 80u64) || (ep.isTls && ep.port == 443u64)
+  if (isDefault) { return ep.host.share() }
+  var sb = stringBuilder()
+  sb.add(ep.host)
+  sb.add(":")
+  sb.addU64(ep.port)
+  sb.build()
+}
+
+private fun h2BuildRpcPath(basePath: &String, service: &String, method: &String): String {
+  var sb = stringBuilder()
+  if (basePath.utf8.len > 0u64) {
+    sb.add(basePath)
+  }
+  sb.add("/")
+  sb.add(service)
+  sb.add("/")
+  sb.add(method)
+  sb.build()
+}
+
+private fun h2IsReservedHeader(lowerKey: &String): Bool =
+  lowerKey == "content-type" ||
+    lowerKey == "te" ||
+    lowerKey == "grpc-encoding" ||
+    lowerKey == "grpc-accept-encoding" ||
+    lowerKey == "host" ||
+    lowerKey == "connection" ||
+    lowerKey == "transfer-encoding" ||
+    h2StartsWithColon(lowerKey)
+
+// ---- Low-level Frame Send / Recv on H2Conn ------------------------------------------------
+
+fun H2Conn.sendFrame(&mut this, net: &mut Net, frame: &H2Frame): Result<Bool, String> {
+  val wire = encodeH2Frame(frame)?
+  var st = this.stream.share()
+  this = h2WithStream(this, grpcStreamClosed())
+  val wr = st.writeAll(net, wire)
+  this = h2WithStream(this, st)
+  wr
+}
+
+fun H2Conn.readRawFrame(&mut this, net: &mut Net): Result<H2Frame, String> {
+  var st = this.stream.share()
+  val timeoutMs = this.timeoutMs
+  this = h2WithStream(this, grpcStreamClosed())
+  val hdrRes = h2ReadExact(st, net, 9u64, timeoutMs)
+  val hdr = when (hdrRes) {
+    is Ok -> hdrRes.value.share()
+    is Err -> {
+      this = h2WithStream(this, st)
+      return Err(hdrRes.error.share())
+    }
+  }
+  val bodyLen = grpcReadBe24(hdr, 0u64).toU64()
+  val frameType = hdr[3u64]
+  val flags = hdr[4u64]
+  val streamId = grpcReadBe32(hdr, 5u64) & 0x7fffffffu32
+  val payRes = h2ReadExact(st, net, bodyLen, timeoutMs)
+  this = h2WithStream(this, st)
+  val payload = when (payRes) {
+    is Ok -> payRes.value.share()
+    is Err -> return Err(payRes.error.share())
+  }
+  Ok(H2Frame(frameType, flags, streamId, payload))
+}
+
+// Strip optional PADDED / PRIORITY fields from DATA or HEADERS payload.
+private fun h2StripFramePayload(frame: &H2Frame, isHeaders: Bool): Result<Bytes, String> {
+  val p = frame.payload.share()
+  var start = 0u64
+  var end = p.len
+  if ((frame.flags & H2_FLAG_PADDED) != 0u8) {
+    if (p.len < 1u64) { return Err("HTTP/2 padded frame missing pad length") }
+    val padLen = p[0].toU64()
+    start = 1u64
+    if (padLen > end - start) { return Err("HTTP/2 pad length exceeds frame payload") }
+    end = end - padLen
+  }
+  if (isHeaders && (frame.flags & H2_FLAG_PRIORITY) != 0u8) {
+    if (end - start < 5u64) { return Err("HTTP/2 HEADERS PRIORITY flag missing 5-byte priority block") }
+    start = start + 5u64
+  }
+  Ok(protoCopyRange(p, start, end))
+}
+
+private fun h2ReplaceStream(streams: &Buf<H2StreamState>, updated: &H2StreamState): Buf<H2StreamState> {
+  var out = Buf<H2StreamState>()
+  var found = false
+  for (i in 0u64 until streams.len) {
+    if (streams[i].streamId == updated.streamId) {
+      out.push(updated.clone())
+      found = true
+    } else {
+      out.push(streams[i].clone())
+    }
+  }
+  if (!found) {
+    out.push(updated.clone())
+  }
+  out
+}
+
+// Read the next HTTP/2 frame from the wire and process it into `H2Conn` state:
+// - Automatically responds to SETTINGS (ACK) and PING (ACK)
+// - Updates flow-control windows and sends WINDOW_UPDATE on incoming DATA
+// - Reassembles HEADERS + CONTINUATION and HPACK-decodes into stream headers / trailers
+// - Buffers DATA bytes per streamId (supporting arbitrary stream multiplexing)
+fun H2Conn.pumpFrame(&mut this, net: &mut Net): Result<H2Frame, String> {
+  val frame = this.readRawFrame(net)?
+  val ft = frame.frameType
+  val fl = frame.flags
+  val sid = frame.streamId
+
+  if (ft == H2_SETTINGS) {
+    if ((fl & H2_FLAG_ACK) != 0u8) {
+      this = h2WithSettingsAcked(this, true)
+      return Ok(frame)
+    }
+    if (frame.payload.len % 6u64 != 0u64) {
+      return Err("HTTP/2 SETTINGS payload length must be multiple of 6")
+    }
+    var enc = this.hpackEnc.clone()
+    var maxFrame = this.maxFrameSize
+    var peerInitWin = this.peerInitialWindowSize
+    var i = 0u64
+    while (i + 6u64 <= frame.payload.len) decreases (frame.payload.len - i) {
+      val id = grpcReadBe16(frame.payload, i)
+      val value = grpcReadBe32(frame.payload, i + 2u64)
+      if (id == H2_SETTINGS_HEADER_TABLE_SIZE) {
+        enc.setMaxTableSize(value.toU64())
+      } else if (id == H2_SETTINGS_INITIAL_WINDOW_SIZE) {
+        peerInitWin = value
+      } else if (id == H2_SETTINGS_MAX_FRAME_SIZE && value >= 16384u32 && value <= 16777215u32) {
+        maxFrame = value
+      }
+      i = i + 6u64
+    }
+    this = h2WithSettings(this, enc, maxFrame, peerInitWin)
+    this.sendFrame(net, h2SettingsAck())?
+    return Ok(frame)
+  }
+
+  if (ft == H2_PING) {
+    if ((fl & H2_FLAG_ACK) == 0u8 && frame.payload.len == 8u64) {
+      val ack = h2PingFrame(frame.payload, true)?
+      this.sendFrame(net, ack)?
+    }
+    return Ok(frame)
+  }
+
+  if (ft == H2_WINDOW_UPDATE) {
+    if (frame.payload.len != 4u64) {
+      return Err("HTTP/2 WINDOW_UPDATE payload must be 4 bytes")
+    }
+    val inc = (grpcReadBe32(frame.payload, 0u64) & 0x7fffffffu32).toI64()
+    if (sid == 0u32) {
+      this = h2WithConnSendWindow(this, this.connSendWindow + inc)
+    } else {
+      val idx = h2FindStreamIdx(this.streams, sid)
+      if (idx < this.streams.len) {
+        val cur = this.streams[idx].clone()
+        val upd = cur.copy(sendWindow = cur.sendWindow + inc)
+        this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+      }
+    }
+    return Ok(frame)
+  }
+
+  if (ft == H2_GOAWAY) {
+    if (frame.payload.len >= 8u64) {
+      val lastSid = grpcReadBe32(frame.payload, 0u64) & 0x7fffffffu32
+      val errCode = grpcReadBe32(frame.payload, 4u64)
+      this = h2WithGoaway(this, lastSid, errCode)
+    }
+    return Ok(frame)
+  }
+
+  if (ft == H2_RST_STREAM && sid != 0u32) {
+    val errCode = if (frame.payload.len >= 4u64) { grpcReadBe32(frame.payload, 0u64) } else { H2_ERR_INTERNAL_ERROR }
+    val idx = h2FindStreamIdx(this.streams, sid)
+    val base = if (idx < this.streams.len) {
+      this.streams[idx].clone()
+    } else {
+      newH2StreamState(sid, this.peerInitialWindowSize)
+    }
+    val upd = base.copy(isReset = true, resetCode = errCode, remoteEndStream = true)
+    this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+    return Ok(frame)
+  }
+
+  if (ft == H2_HEADERS && sid != 0u32) {
+    var headerBlock = h2StripFramePayload(frame, true)?
+    val endStream = (fl & H2_FLAG_END_STREAM) != 0u8
+    var endHeaders = (fl & H2_FLAG_END_HEADERS) != 0u8
+    // Assemble any CONTINUATION frames belonging to this header block
+    for (step in 0u64 until 1024u64) {
+      if (endHeaders) { break }
+      val cont = this.readRawFrame(net)?
+      if (cont.frameType != H2_CONTINUATION || cont.streamId != sid) {
+        return Err("expected HTTP/2 CONTINUATION frame for stream $sid")
+      }
+      headerBlock.append(cont.payload)
+      endHeaders = (cont.flags & H2_FLAG_END_HEADERS) != 0u8
+    }
+    if (!endHeaders) {
+      return Err("HTTP/2 HEADERS block missing END_HEADERS after CONTINUATION limit")
+    }
+
+    var dec = this.hpackDec.clone()
+    val decoded = dec.decode(headerBlock)?
+    this = h2WithHpackDec(this, dec)
+
+    val idx = h2FindStreamIdx(this.streams, sid)
+    val base = if (idx < this.streams.len) {
+      this.streams[idx].clone()
+    } else {
+      newH2StreamState(sid, this.peerInitialWindowSize)
+    }
+
+    val upd = if (!base.headersDone) {
+      val encOpt = h2FindHeader(decoded, "grpc-encoding")
+      val peerEnc = if (encOpt != null) { encOpt } else { base.peerEncoding.share() }
+      base.copy(
+        headers = decoded,
+        headersDone = true,
+        remoteEndStream = base.remoteEndStream || endStream,
+        peerEncoding = peerEnc
+      )
+    } else {
+      var trs = cloneHpackHeaders(base.trailers)
+      for (i in 0u64 until decoded.len) {
+        trs.push(decoded[i].clone())
+      }
+      base.copy(
+        trailers = trs,
+        remoteEndStream = base.remoteEndStream || endStream
+      )
+    }
+    this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+    return Ok(frame)
+  }
+
+  if (ft == H2_DATA && sid != 0u32) {
+    val rawLen = frame.payload.len
+    val chunkData = h2StripFramePayload(frame, false)?
+    val endStream = (fl & H2_FLAG_END_STREAM) != 0u8
+
+    val idx = h2FindStreamIdx(this.streams, sid)
+    val base = if (idx < this.streams.len) {
+      this.streams[idx].clone()
+    } else {
+      newH2StreamState(sid, this.peerInitialWindowSize)
+    }
+
+    var buf = protoCopyRange(base.dataBuf, base.dataPos, base.dataBuf.len)
+    buf.append(chunkData)
+    val upd = base.copy(
+      dataBuf = buf,
+      dataPos = 0u64,
+      remoteEndStream = base.remoteEndStream || endStream
+    )
+    this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+
+    // Replenish connection and stream flow-control windows per RFC 9113 §6.9
+    if (rawLen > 0u64) {
+      val inc = rawLen.truncU32()
+      val wuConn = h2WindowUpdateFrame(0u32, inc)?
+      this.sendFrame(net, wuConn)?
+      if (!endStream) {
+        val wuStream = h2WindowUpdateFrame(sid, inc)?
+        this.sendFrame(net, wuStream)?
+      }
+    }
+    return Ok(frame)
+  }
+
+  // Unknown or advisory frame types (e.g. PRIORITY) are ignored per RFC 9113 §4.1
+  Ok(frame)
+}
+
+// ---- Connection Constructors (Client & Server) --------------------------------------------
+
+fun h2ClientConnectConfigured(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &String,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64,
+  useGzip: Bool,
+  defaultHeaders: &GrpcMetadata
+): Result<H2Conn, GrpcStatus> {
+  val epRes = parseGrpcUrl(url)
+  val ep = when (epRes) {
+    is Ok -> epRes.value.clone()
+    is Err -> return Err(GrpcStatus(GRPC_INVALID_ARGUMENT, epRes.error.share()))
+  }
+  val stRes = grpcStreamOpen(net, rng, ep, caAnchors, nowSecs, timeoutMs)
+  var stream = when (stRes) {
+    is Ok -> stRes.value.share()
+    is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, stRes.error.share()))
+  }
+
+  // Send 24-byte HTTP/2 client connection preface + initial SETTINGS + connection WINDOW_UPDATE
+  val prefWr = stream.writeAll(net, h2ClientPreface())
+  when (prefWr) {
+    is Ok -> {}
+    is Err -> { stream.close(net); return Err(GrpcStatus(GRPC_UNAVAILABLE, prefWr.error.share())) }
+  }
+
+  var conn = H2Conn(
+    true,
+    ep,
+    stream,
+    timeoutMs,
+    hpackEncoder(),
+    hpackDecoder(),
+    1u32,
+    H2_DEFAULT_MAX_FRAME,
+    H2_DEFAULT_WINDOW,
+    H2_TARGET_WINDOW.toI64(),
+    65535u32,
+    Buf<H2StreamState>(),
+    false,
+    false,
+    0u32,
+    0u32,
+    useGzip,
+    defaultHeaders.clone()
+  )
+
+  val setRes = conn.sendFrame(net, h2DefaultSettings())
+  when (setRes) {
+    is Ok -> {}
+    is Err -> { conn.close(net); return Err(GrpcStatus(GRPC_UNAVAILABLE, setRes.error.share())) }
+  }
+  val wuRes = h2WindowUpdateFrame(0u32, H2_TARGET_WINDOW - 65535u32)
+  when (wuRes) {
+    is Ok -> {
+      val sw = conn.sendFrame(net, wuRes.value)
+      when (sw) {
+        is Ok -> {}
+        is Err -> { conn.close(net); return Err(GrpcStatus(GRPC_UNAVAILABLE, sw.error.share())) }
+      }
+    }
+    is Err -> {}
+  }
+  Ok(conn)
+}
+
+fun h2ClientConnect(net: &mut Net, rng: &mut Rng, url: &String): Result<H2Conn, GrpcStatus> =
+  h2ClientConnectConfigured(net, rng, url, Buf<Bytes>(), 0u64, 15000u64, false, emptyMetadata())
+
+fun h2ClientConnectTls(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &String,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<H2Conn, GrpcStatus> =
+  h2ClientConnectConfigured(net, rng, url, caAnchors, nowSecs, timeoutMs, false, emptyMetadata())
+
+// Send an HTTP/2 PING and wait for the matching PING ACK (also servicing any SETTINGS/etc.).
+fun H2Conn.ping(&mut this, net: &mut Net, opaque8: &Bytes): Result<Bool, String> {
+  val pf = h2PingFrame(opaque8, false)?
+  this.sendFrame(net, pf)?
+  for (step in 0u64 until 1024u64) {
+    val f = this.pumpFrame(net)?
+    if (f.frameType == H2_PING && (f.flags & H2_FLAG_ACK) != 0u8 && f.payload == opaque8) {
+      return Ok(true)
+    }
+  }
+  Err("did not receive HTTP/2 PING ACK")
+}
+
+fun H2Conn.sendRstStream(&mut this, net: &mut Net, streamId: U32, errorCode: U32): Result<Bool, String> =
+  this.sendFrame(net, h2RstStreamFrame(streamId, errorCode))
+
+fun H2Conn.sendGoaway(&mut this, net: &mut Net, lastStreamId: U32, errorCode: U32, debug: &Bytes): Result<Bool, String> =
+  this.sendFrame(net, h2GoawayFrame(lastStreamId, errorCode, debug))
+
+fun H2Conn.close(&mut this, net: &mut Net) {
+  var st = this.stream.share()
+  this = h2WithStream(this, grpcStreamClosed())
+  st.close(net)
+}
+
+// ---- HTTP/2 Server Listener & Handshake ---------------------------------------------------
+
+data H2Server(
+  val listener: U64,
+  val port: U64,
+  val timeoutMs: U64
+)
+
+fun h2ServerListen(net: &mut Net, host: &String, port: U64): Result<H2Server, String> {
+  val l = if (host.utf8.len == 0u64) {
+    net.listen(port)
+  } else {
+    net.listenOn(host.utf8, port)
+  }
+  if (l == 0u64) {
+    return Err("failed to bind HTTP/2 server listener on $host:$port")
+  }
+  val boundPort = net.port(l)
+  val actualPort = if (boundPort != 0u64) { boundPort } else { port }
+  Ok(H2Server(l, actualPort, 15000u64))
+}
+
+fun H2Server.close(&mut this, net: &mut Net) {
+  if (this.listener != 0u64) {
+    net.close(this.listener)
+    this = H2Server(0u64, 0u64, this.timeoutMs)
+  }
+}
+
+// Perform server-side HTTP/2 connection preface verification + initial SETTINGS on an accepted socket.
+fun h2ServerHandshakeOnSocket(net: &mut Net, sock: U64, timeoutMs: U64): Result<H2Conn, String> {
+  var st = grpcStreamFromSocket(sock)
+  val pref = h2ReadExact(st, net, 24u64, timeoutMs)?
+  if (pref != h2ClientPreface()) {
+    st.close(net)
+    return Err("invalid HTTP/2 client connection preface")
+  }
+  var conn = H2Conn(
+    false,
+    GrpcUrl(false, "127.0.0.1", 0u64, ""),
+    st,
+    timeoutMs,
+    hpackEncoder(),
+    hpackDecoder(),
+    2u32,
+    H2_DEFAULT_MAX_FRAME,
+    H2_DEFAULT_WINDOW,
+    H2_TARGET_WINDOW.toI64(),
+    65535u32,
+    Buf<H2StreamState>(),
+    false,
+    false,
+    0u32,
+    0u32,
+    false,
+    emptyMetadata()
+  )
+  // Send server's initial SETTINGS + connection WINDOW_UPDATE
+  conn.sendFrame(net, h2DefaultSettings())?
+  val wu = h2WindowUpdateFrame(0u32, H2_TARGET_WINDOW - 65535u32)?
+  conn.sendFrame(net, wu)?
+  // Pump client's initial SETTINGS (sending SETTINGS ACK)
+  for (step in 0u64 until 16u64) {
+    val f = conn.pumpFrame(net)?
+    if (f.frameType == H2_SETTINGS && (f.flags & H2_FLAG_ACK) == 0u8) {
+      break
+    }
+  }
+  Ok(conn)
+}
+
+fun h2ServerAccept(net: &mut Net, server: &H2Server): Result<H2Conn, String> {
+  val sock = net.accept(server.listener)
+  if (sock == 0u64) {
+    return Err("net.accept failed on HTTP/2 server")
+  }
+  net.setNoDelay(sock, 1u64)
+  h2ServerHandshakeOnSocket(net, sock, server.timeoutMs)
+}
+
+// ---- Core gRPC Stream Operations over H2Conn ----------------------------------------------
+
+// Open a new odd-numbered client HTTP/2 stream for `/service/method` with HPACK-encoded gRPC headers.
+fun H2Conn.openGrpcStream(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  metadata: &GrpcMetadata,
+  useGzip: Bool,
+  endStream: Bool
+): Result<U32, GrpcStatus> {
+  val sid = this.nextStreamId
+  this = h2WithNextStreamId(this, sid + 2u32)
+
+  val scheme = if (this.endpoint.isTls) { "https" } else { "http" }
+  val rpcPath = h2BuildRpcPath(this.endpoint.basePath, service, method)
+  val auth = h2BuildAuthority(this.endpoint)
+
+  var hdrs = Buf<HpackHeader>()
+  hdrs.push(HpackHeader(":method", "POST"))
+  hdrs.push(HpackHeader(":scheme", scheme))
+  hdrs.push(HpackHeader(":path", rpcPath))
+  hdrs.push(HpackHeader(":authority", auth))
+  hdrs.push(HpackHeader("content-type", CONTENT_TYPE_GRPC))
+  hdrs.push(HpackHeader("te", "trailers"))
+  hdrs.push(HpackHeader("user-agent", "clever-grpc/0.2.0"))
+  hdrs.push(HpackHeader("grpc-accept-encoding", "identity,gzip"))
+  if (useGzip) {
+    hdrs.push(HpackHeader("grpc-encoding", "gzip"))
+  }
+
+  // Add default builder headers first, then per-call metadata
+  for (i in 0u64 until this.defaultHeaders.entries.len) {
+    val k = asciiLower(this.defaultHeaders.entries[i].key)
+    if (!h2IsReservedHeader(k)) {
+      hdrs.push(HpackHeader(k, this.defaultHeaders.entries[i].value.share()))
+    }
+  }
+  for (i in 0u64 until metadata.entries.len) {
+    val k = asciiLower(metadata.entries[i].key)
+    if (!h2IsReservedHeader(k)) {
+      hdrs.push(HpackHeader(k, metadata.entries[i].value.share()))
+    }
+  }
+
+  var enc = this.hpackEnc.clone()
+  val block = enc.encode(hdrs)
+  this = h2WithHpackEnc(this, enc)
+
+  val stState = newH2StreamState(sid, this.peerInitialWindowSize).copy(localEndStream = endStream)
+  this = h2WithStreams(this, h2ReplaceStream(this.streams, stState))
+
+  val frame = h2HeadersFrame(sid, block, endStream, true)
+  val sr = this.sendFrame(net, frame)
+  when (sr) {
+    is Ok -> Ok(sid)
+    is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, sr.error.share()))
+  }
+}
+
+// Send a gRPC message on `streamId` as 1+ HTTP/2 DATA frames (respecting `maxFrameSize`).
+fun H2Conn.sendGrpcMessage(
+  &mut this,
+  net: &mut Net,
+  streamId: U32,
+  payload: &Bytes,
+  useGzip: Bool,
+  endStream: Bool
+): Result<Bool, GrpcStatus> {
+  val framed = encodeGrpcFrameCompressed(payload, useGzip)
+  val maxChunk = if (this.maxFrameSize > 0u32) { this.maxFrameSize.toU64() } else { 16384u64 }
+  var pos = 0u64
+  while (pos < framed.len) decreases (framed.len - pos) {
+    val rem = framed.len - pos
+    val take = if (rem > maxChunk) { maxChunk } else { rem }
+    val isLast = pos + take >= framed.len
+    val chunk = protoCopyRange(framed, pos, pos + take)
+    val df = h2DataFrame(streamId, chunk, endStream && isLast)
+    val sr = this.sendFrame(net, df)
+    when (sr) {
+      is Ok -> {}
+      is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, sr.error.share()))
+    }
+    pos = pos + take
+  }
+  if (endStream) {
+    val idx = h2FindStreamIdx(this.streams, streamId)
+    if (idx < this.streams.len) {
+      val upd = this.streams[idx].clone().copy(localEndStream = true)
+      this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+    }
+  }
+  Ok(true)
+}
+
+// Half-close local sending side of `streamId` with an empty DATA frame carrying END_STREAM.
+fun H2Conn.sendEndStream(&mut this, net: &mut Net, streamId: U32): Result<Bool, GrpcStatus> {
+  val idx = h2FindStreamIdx(this.streams, streamId)
+  if (idx < this.streams.len && this.streams[idx].localEndStream) {
+    return Ok(true)
+  }
+  val df = h2DataFrame(streamId, Bytes(), true)
+  val sr = this.sendFrame(net, df)
+  when (sr) {
+    is Ok -> {
+      if (idx < this.streams.len) {
+        val upd = this.streams[idx].clone().copy(localEndStream = true)
+        this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+      }
+      Ok(true)
+    }
+    is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, sr.error.share()))
+  }
+}
+
+// Parse gRPC status from a stream's trailers (or initial headers for trailers-only responses).
+private fun h2ExtractStreamStatus(st: &H2StreamState): GrpcStatus {
+  if (st.isReset) {
+    val code = if (st.resetCode == H2_ERR_CANCEL) { GRPC_CANCELLED } else { GRPC_INTERNAL }
+    return GrpcStatus(code, "HTTP/2 stream reset with error code ${st.resetCode}")
+  }
+  // Check trailers first, then initial headers (Trailers-Only response)
+  val trStatusOpt = h2FindHeader(st.trailers, "grpc-status")
+  val hdrStatusOpt = h2FindHeader(st.headers, "grpc-status")
+  val statusStr = if (trStatusOpt != null) {
+    trStatusOpt
+  } else if (hdrStatusOpt != null) {
+    hdrStatusOpt
+  } else {
+    val httpStOpt = h2FindHeader(st.headers, ":status")
+    val httpSt = if (httpStOpt != null) { httpStOpt } else { "" }
+    if (httpSt != "200" && httpSt.utf8.len > 0u64) {
+      return GrpcStatus(GRPC_UNKNOWN, "HTTP/2 non-200 status: $httpSt")
+    }
+    return GrpcStatus(GRPC_INTERNAL, "HTTP/2 response missing grpc-status trailer")
+  }
+
+  val pr = parseU64(statusStr, 10u32)
+  val code = when (pr) {
+    is Ok -> pr.value.truncU32()
+    is Err -> return GrpcStatus(GRPC_INTERNAL, "invalid grpc-status: $statusStr")
+  }
+  val trMsg = h2FindHeader(st.trailers, "grpc-message")
+  val hdrMsg = h2FindHeader(st.headers, "grpc-message")
+  val rawMsg = if (trMsg != null) { trMsg } else { if (hdrMsg != null) { hdrMsg } else { "" } }
+  val msg = if (rawMsg.utf8.len > 0u64) { grpcPercentDecode(rawMsg) } else { "" }
+  GrpcStatus(code, msg)
+}
+
+// Try to pop one complete 5-byte gRPC message frame from `streamId`'s buffered DATA,
+// pumping frames from the socket until a message arrives or the stream ends.
+// Returns `Ok(msgBytes)` for a message, `Ok(null)` on clean stream EOF (grpc-status=0 for client,
+// or END_STREAM for server), or `Err(GrpcStatus)` on gRPC error / reset.
+fun H2Conn.recvGrpcMessage(&mut this, net: &mut Net, streamId: U32): Result<Bytes?, GrpcStatus> {
+  for (step in 0u64 until 1048576u64) {
+    val idx = h2FindStreamIdx(this.streams, streamId)
+    if (idx < this.streams.len) {
+      val st = this.streams[idx].clone()
+      if (st.isReset) {
+        return Err(h2ExtractStreamStatus(st))
+      }
+      val dec = tryDecodeGrpcFrame(st.dataBuf, st.dataPos)
+      when (dec) {
+        is GrpcFrameDecode.Error -> return Err(GrpcStatus(GRPC_INTERNAL, dec.reason.share()))
+        is GrpcFrameDecode.Frame -> {
+          val upd = st.copy(dataPos = dec.nextPos)
+          this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+          val plainRes = decodeGrpcFrameDecompressed(dec.frame, st.peerEncoding)
+          return when (plainRes) {
+            is Ok -> Ok(plainRes.value.share())
+            is Err -> Err(GrpcStatus(GRPC_INTERNAL, plainRes.error.share()))
+          }
+        }
+        is GrpcFrameDecode.Incomplete -> {
+          if (st.remoteEndStream) {
+            if (st.dataPos < st.dataBuf.len) {
+              return Err(GrpcStatus(GRPC_INTERNAL, "truncated gRPC message frame at END_STREAM"))
+            }
+            if (this.isClient) {
+              val status = h2ExtractStreamStatus(st)
+              if (!status.isOk()) {
+                return Err(status)
+              }
+            }
+            return Ok(null)
+          }
+        }
+      }
+    }
+    val pr = this.pumpFrame(net)
+    when (pr) {
+      is Ok -> {}
+      is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, pr.error.share()))
+    }
+  }
+  Err(GrpcStatus(GRPC_DEADLINE_EXCEEDED, "exceeded HTTP/2 frame pump budget"))
+}
+
+fun H2Conn.streamHeaders(&this, streamId: U32): GrpcMetadata {
+  val idx = h2FindStreamIdx(this.streams, streamId)
+  if (idx >= this.streams.len) { return emptyMetadata() }
+  h2HeadersToMetadata(this.streams[idx].headers)
+}
+
+fun H2Conn.streamTrailers(&this, streamId: U32): GrpcMetadata {
+  val idx = h2FindStreamIdx(this.streams, streamId)
+  if (idx >= this.streams.len) { return emptyMetadata() }
+  h2HeadersToMetadata(this.streams[idx].trailers)
+}
+
+fun H2Conn.streamStatus(&this, streamId: U32): GrpcStatus {
+  val idx = h2FindStreamIdx(this.streams, streamId)
+  if (idx >= this.streams.len) { return GrpcStatus(GRPC_UNKNOWN, "unknown stream $streamId") }
+  h2ExtractStreamStatus(this.streams[idx])
+}
+
+// Wait until `remoteEndStream` is received on `streamId` (draining trailers).
+fun H2Conn.waitEndStream(&mut this, net: &mut Net, streamId: U32): Result<GrpcStatus, GrpcStatus> {
+  for (step in 0u64 until 1048576u64) {
+    val idx = h2FindStreamIdx(this.streams, streamId)
+    if (idx < this.streams.len && this.streams[idx].remoteEndStream) {
+      val st = h2ExtractStreamStatus(this.streams[idx])
+      if (!st.isOk()) { return Err(st) }
+      return Ok(st)
+    }
+    val pr = this.pumpFrame(net)
+    when (pr) {
+      is Ok -> {}
+      is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, pr.error.share()))
+    }
+  }
+  Err(GrpcStatus(GRPC_DEADLINE_EXCEEDED, "timed out waiting for HTTP/2 trailers"))
+}
+
+// ---- Pattern 1: Unary RPC over HTTP/2 -----------------------------------------------------
+
+// Send a unary request (HEADERS + DATA with END_STREAM) and return the allocated stream ID.
+// Split send/recv enables pipelining/multiplexing multiple unary calls on one H2Conn!
+fun H2Conn.sendUnary(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<U32, GrpcStatus> {
+  val sid = this.openGrpcStream(net, service, method, metadata, this.useGzip, false)?
+  this.sendGrpcMessage(net, sid, reqBytes, this.useGzip, true)?
+  Ok(sid)
+}
+
+// Receive the unary response + trailers for `streamId`.
+fun H2Conn.recvUnary(&mut this, net: &mut Net, streamId: U32): Result<GrpcResponse, GrpcStatus> {
+  val msgOpt = this.recvGrpcMessage(net, streamId)?
+  this.waitEndStream(net, streamId)?
+  val payload = if (msgOpt != null) { msgOpt } else { Bytes() }
+  Ok(GrpcResponse(payload, this.streamHeaders(streamId), this.streamTrailers(streamId)))
+}
+
+// Synchronous unary RPC over HTTP/2.
+fun H2Conn.unaryCall(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<GrpcResponse, GrpcStatus> {
+  val sid = this.sendUnary(net, service, method, reqBytes, metadata)?
+  this.recvUnary(net, sid)
+}
+
+// ---- Pattern 2: Server-Streaming RPC (`GrpcServerStream`) ---------------------------------
+
+data GrpcServerStream(
+  val streamId: U32,
+  val done: Bool,
+  val headers: GrpcMetadata,
+  val trailers: GrpcMetadata,
+  val status: GrpcStatus
+)
+
+fun H2Conn.openServerStream(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<GrpcServerStream, GrpcStatus> {
+  val sid = this.sendUnary(net, service, method, reqBytes, metadata)?
+  Ok(GrpcServerStream(sid, false, emptyMetadata(), emptyMetadata(), grpcOk()))
+}
+
+// Receive the next message from a server-streaming HTTP/2 RPC.
+// Returns `Ok(msgBytes)` per message, `Ok(null)` when the stream completes with GRPC_OK,
+// or `Err(GrpcStatus)` if the server terminated the stream with a non-OK status.
+fun GrpcServerStream.recvMsg(&mut this, conn: &mut H2Conn, net: &mut Net): Result<Bytes?, GrpcStatus> {
+  if (this.done) { return Ok(null) }
+  val msgRes = conn.recvGrpcMessage(net, this.streamId)
+  when (msgRes) {
+    is Err -> {
+      this = GrpcServerStream(
+        this.streamId,
+        true,
+        conn.streamHeaders(this.streamId),
+        conn.streamTrailers(this.streamId),
+        msgRes.error.clone()
+      )
+      Err(msgRes.error.clone())
+    }
+    is Ok -> {
+      val v = msgRes.value.share()
+      if (v == null) {
+        this = GrpcServerStream(
+          this.streamId,
+          true,
+          conn.streamHeaders(this.streamId),
+          conn.streamTrailers(this.streamId),
+          conn.streamStatus(this.streamId)
+        )
+        return Ok(null)
+      }
+      this = GrpcServerStream(
+        this.streamId,
+        false,
+        conn.streamHeaders(this.streamId),
+        this.trailers.clone(),
+        this.status.clone()
+      )
+      Ok(v)
+    }
+  }
+}
+
+// ---- Pattern 3: Client-Streaming RPC (`GrpcClientStream`) ---------------------------------
+
+data GrpcClientStream(
+  val streamId: U32,
+  val sendClosed: Bool
+)
+
+fun H2Conn.openClientStream(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  metadata: &GrpcMetadata
+): Result<GrpcClientStream, GrpcStatus> {
+  val sid = this.openGrpcStream(net, service, method, metadata, this.useGzip, false)?
+  Ok(GrpcClientStream(sid, false))
+}
+
+fun GrpcClientStream.sendMsg(&mut this, conn: &mut H2Conn, net: &mut Net, msgBytes: &Bytes): Result<Bool, GrpcStatus> {
+  if (this.sendClosed) {
+    return Err(GrpcStatus(GRPC_FAILED_PRECONDITION, "client stream send half already closed"))
+  }
+  conn.sendGrpcMessage(net, this.streamId, msgBytes, conn.useGzip, false)
+}
+
+fun GrpcClientStream.closeSend(&mut this, conn: &mut H2Conn, net: &mut Net): Result<Bool, GrpcStatus> {
+  if (this.sendClosed) { return Ok(true) }
+  conn.sendEndStream(net, this.streamId)?
+  this = GrpcClientStream(this.streamId, true)
+  Ok(true)
+}
+
+fun GrpcClientStream.finish(&mut this, conn: &mut H2Conn, net: &mut Net): Result<GrpcResponse, GrpcStatus> {
+  this.closeSend(conn, net)?
+  conn.recvUnary(net, this.streamId)
+}
+
+// ---- Pattern 4: Bidirectional Streaming RPC (`GrpcBidiStream`) ----------------------------
+
+data GrpcBidiStream(
+  val streamId: U32,
+  val sendClosed: Bool,
+  val recvClosed: Bool,
+  val headers: GrpcMetadata,
+  val trailers: GrpcMetadata,
+  val status: GrpcStatus
+)
+
+fun H2Conn.openBidiStream(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  metadata: &GrpcMetadata
+): Result<GrpcBidiStream, GrpcStatus> {
+  val sid = this.openGrpcStream(net, service, method, metadata, this.useGzip, false)?
+  Ok(GrpcBidiStream(sid, false, false, emptyMetadata(), emptyMetadata(), grpcOk()))
+}
+
+fun GrpcBidiStream.sendMsg(&mut this, conn: &mut H2Conn, net: &mut Net, msgBytes: &Bytes): Result<Bool, GrpcStatus> {
+  if (this.sendClosed) {
+    return Err(GrpcStatus(GRPC_FAILED_PRECONDITION, "bidi stream send half already closed"))
+  }
+  conn.sendGrpcMessage(net, this.streamId, msgBytes, conn.useGzip, false)
+}
+
+fun GrpcBidiStream.closeSend(&mut this, conn: &mut H2Conn, net: &mut Net): Result<Bool, GrpcStatus> {
+  if (this.sendClosed) { return Ok(true) }
+  conn.sendEndStream(net, this.streamId)?
+  this = GrpcBidiStream(
+    this.streamId,
+    true,
+    this.recvClosed,
+    this.headers.clone(),
+    this.trailers.clone(),
+    this.status.clone()
+  )
+  Ok(true)
+}
+
+fun GrpcBidiStream.recvMsg(&mut this, conn: &mut H2Conn, net: &mut Net): Result<Bytes?, GrpcStatus> {
+  if (this.recvClosed) { return Ok(null) }
+  val msgRes = conn.recvGrpcMessage(net, this.streamId)
+  when (msgRes) {
+    is Err -> {
+      this = GrpcBidiStream(
+        this.streamId,
+        this.sendClosed,
+        true,
+        conn.streamHeaders(this.streamId),
+        conn.streamTrailers(this.streamId),
+        msgRes.error.clone()
+      )
+      Err(msgRes.error.clone())
+    }
+    is Ok -> {
+      val v = msgRes.value.share()
+      if (v == null) {
+        this = GrpcBidiStream(
+          this.streamId,
+          this.sendClosed,
+          true,
+          conn.streamHeaders(this.streamId),
+          conn.streamTrailers(this.streamId),
+          conn.streamStatus(this.streamId)
+        )
+        return Ok(null)
+      }
+      this = GrpcBidiStream(
+        this.streamId,
+        this.sendClosed,
+        false,
+        conn.streamHeaders(this.streamId),
+        this.trailers.clone(),
+        this.status.clone()
+      )
+      Ok(v)
+    }
+  }
+}
+
+fun GrpcBidiStream.finish(&mut this, conn: &mut H2Conn, net: &mut Net): Result<GrpcStatus, GrpcStatus> {
+  this.closeSend(conn, net)?
+  if (this.recvClosed) {
+    return Ok(this.status.clone())
+  }
+  val st = conn.waitEndStream(net, this.streamId)?
+  this = GrpcBidiStream(
+    this.streamId,
+    true,
+    true,
+    conn.streamHeaders(this.streamId),
+    conn.streamTrailers(this.streamId),
+    st.clone()
+  )
+  Ok(st)
+}
+
+// ---- Server-Side HTTP/2 gRPC RPC Helpers --------------------------------------------------
+
+@derive(Eq)
+data H2ServerRpc(
+  val streamId: U32,
+  val path: String,
+  val service: String,
+  val method: String,
+  val headers: GrpcMetadata,
+  val reqEncoding: String
+)
+
+private data H2PathParts(val service: String, val method: String)
+
+private fun h2SplitRpcPath(path: &String): H2PathParts {
+  val b = path.utf8
+  var end = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 63u8) { end = i; break }
+  }
+  var lastSlash = end
+  for (i in 0u64 until end) {
+    if (b[i] == 47u8) { lastSlash = i }
+  }
+  if (lastSlash >= end) {
+    return H2PathParts("", fromUtf8Lossy(protoCopyRange(b, 0u64, end)))
+  }
+  val method = fromUtf8Lossy(protoCopyRange(b, lastSlash + 1u64, end))
+  var prevSlash = 0u64
+  var hasPrev = false
+  for (i in 0u64 until lastSlash) {
+    if (b[i] == 47u8) { prevSlash = i; hasPrev = true }
+  }
+  val svcStart = if (hasPrev) { prevSlash + 1u64 } else { 0u64 }
+  val service = fromUtf8Lossy(protoCopyRange(b, svcStart, lastSlash))
+  H2PathParts(service, method)
+}
+
+// Pump frames until a newly opened client gRPC stream delivers its initial HEADERS.
+fun H2Conn.serverAcceptRpc(&mut this, net: &mut Net): Result<H2ServerRpc, String> {
+  for (step in 0u64 until 1048576u64) {
+    for (i in 0u64 until this.streams.len) {
+      if (this.streams[i].headersDone && !this.streams[i].accepted) {
+        val st = this.streams[i].clone()
+        val upd = st.copy(accepted = true)
+        this = h2WithStreams(this, h2ReplaceStream(this.streams, upd))
+        val pathOpt = h2FindHeader(st.headers, ":path")
+        val path = if (pathOpt != null) { pathOpt } else { "" }
+        val parts = h2SplitRpcPath(path)
+        val meta = h2HeadersToMetadata(st.headers)
+        return Ok(H2ServerRpc(st.streamId, path, parts.service.share(), parts.method.share(), meta, st.peerEncoding.share()))
+      }
+    }
+    this.pumpFrame(net)?
+  }
+  Err("exceeded frame pump budget waiting for incoming HTTP/2 RPC")
+}
+
+// Receive the next client-sent Protobuf message on `streamId` (auto-decompressing gzip if compressed=1).
+// Returns `Ok(null)` when the client sends END_STREAM.
+fun H2Conn.serverRecvMsg(&mut this, net: &mut Net, streamId: U32): Result<Bytes?, String> {
+  val r = this.recvGrpcMessage(net, streamId)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err(r.error.format())
+  }
+}
+
+// Send initial HTTP/2 gRPC response HEADERS (`:status: 200`, `content-type: application/grpc`, optional `grpc-encoding: gzip`).
+fun H2Conn.serverSendHeaders(
+  &mut this,
+  net: &mut Net,
+  streamId: U32,
+  respHeaders: &GrpcMetadata,
+  useGzip: Bool
+): Result<Bool, String> {
+  var hdrs = Buf<HpackHeader>()
+  hdrs.push(HpackHeader(":status", "200"))
+  hdrs.push(HpackHeader("content-type", CONTENT_TYPE_GRPC))
+  if (useGzip) {
+    hdrs.push(HpackHeader("grpc-encoding", "gzip"))
+  }
+  for (i in 0u64 until respHeaders.entries.len) {
+    val k = asciiLower(respHeaders.entries[i].key)
+    if (!h2IsReservedHeader(k)) {
+      hdrs.push(HpackHeader(k, respHeaders.entries[i].value.share()))
+    }
+  }
+  var enc = this.hpackEnc.clone()
+  val block = enc.encode(hdrs)
+  this = h2WithHpackEnc(this, enc)
+  this.sendFrame(net, h2HeadersFrame(streamId, block, false, true))
+}
+
+// Send a server response message on `streamId` as HTTP/2 DATA frame(s).
+fun H2Conn.serverSendMsg(
+  &mut this,
+  net: &mut Net,
+  streamId: U32,
+  payload: &Bytes,
+  useGzip: Bool
+): Result<Bool, String> {
+  val r = this.sendGrpcMessage(net, streamId, payload, useGzip, false)
+  when (r) {
+    is Ok -> Ok(true)
+    is Err -> Err(r.error.format())
+  }
+}
+
+// Send trailing HTTP/2 HEADERS (`END_STREAM | END_HEADERS`) with `grpc-status`, optional `grpc-message`, and custom trailers.
+fun H2Conn.serverSendTrailers(
+  &mut this,
+  net: &mut Net,
+  streamId: U32,
+  status: &GrpcStatus,
+  trailers: &GrpcMetadata
+): Result<Bool, String> {
+  var hdrs = Buf<HpackHeader>()
+  var sb = stringBuilder()
+  sb.addU64(status.code.toU64())
+  hdrs.push(HpackHeader("grpc-status", sb.build()))
+  if (status.message.utf8.len > 0u64) {
+    hdrs.push(HpackHeader("grpc-message", grpcPercentEncode(status.message)))
+  }
+  for (i in 0u64 until trailers.entries.len) {
+    val k = asciiLower(trailers.entries[i].key)
+    if (k != "grpc-status" && k != "grpc-message" && k.utf8.len > 0u64 && !h2StartsWithColon(k)) {
+      hdrs.push(HpackHeader(k, trailers.entries[i].value.share()))
+    }
+  }
+  var enc = this.hpackEnc.clone()
+  val block = enc.encode(hdrs)
+  this = h2WithHpackEnc(this, enc)
+  this.sendFrame(net, h2HeadersFrame(streamId, block, true, true))
+}
+
+// Convenience: send headers + single message + trailers for a unary HTTP/2 gRPC RPC.
+fun H2Conn.serverFinishUnary(
+  &mut this,
+  net: &mut Net,
+  streamId: U32,
+  payload: &Bytes,
+  respHeaders: &GrpcMetadata,
+  status: &GrpcStatus,
+  trailers: &GrpcMetadata,
+  useGzip: Bool
+): Result<Bool, String> {
+  this.serverSendHeaders(net, streamId, respHeaders, useGzip)?
+  if (status.isOk()) {
+    this.serverSendMsg(net, streamId, payload, useGzip)?
+  }
+  this.serverSendTrailers(net, streamId, status, trailers)
+}

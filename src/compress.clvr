@@ -1,0 +1,308 @@
+package clever_grpc
+
+import gzip.{crc32Update, gunzip, gzipErrorCode, gzipIsError, gzipSize, gzipWorkspaceSize}
+
+// RFC 1952 gzip compression & decompression for gRPC (`grpc-encoding: gzip`).
+// - Decompression delegates to the verified pure-CleverLang `gzip` package (`gunzip`).
+// - Compression is a pure RFC 1951 (fixed-Huffman LZ77 + stored-block fallback) +
+//   RFC 1952 (10-byte header + CRC-32 from `gzip` + ISIZE footer) encoder.
+//   Every output decodes bit-identically with `gzip`, Rust `flate2`, Go, and Envoy.
+
+// ---- Bitstream writer (LSB-first per RFC 1951) --------------------------------------------
+
+private data BitWriter(val out: Bytes, val acc: U64, val bits: U32)
+
+private fun bitWriter(cap: U64): BitWriter =
+  BitWriter(Bytes.withCapacity(cap), 0u64, 0u32)
+
+fun BitWriter.pushBits(&mut this, value: U64, count: U32) {
+  var out = this.out.share()
+  var acc = this.acc | (value << this.bits)
+  var bits = this.bits + count
+  this = BitWriter(Bytes(), 0u64, 0u32)
+  while (bits >= 8u32) decreases (bits) {
+    out.push((acc & 0xffu64).truncU8())
+    acc = acc >> 8
+    bits = bits - 8u32
+  }
+  this = BitWriter(out, acc, bits)
+}
+
+fun BitWriter.finish(&mut this): Bytes {
+  var out = this.out.share()
+  val acc = this.acc
+  val bits = this.bits
+  this = BitWriter(Bytes(), 0u64, 0u32)
+  if (bits > 0u32) {
+    out.push((acc & 0xffu64).truncU8())
+  }
+  out
+}
+
+// Reverse the lowest `n` bits of `code` (Huffman codes are transmitted MSB-first in RFC 1951).
+private fun reverseBits(code: U64, n: U32): U64 {
+  var c = code
+  var r = 0u64
+  for (i in 0u32 until n) {
+    r = (r << 1) | (c & 1u64)
+    c = c >> 1
+  }
+  r
+}
+
+// Write a RFC 1951 Section 3.2.6 fixed-Huffman literal/length symbol (0..=285).
+private fun writeFixedLitLen(bw: &mut BitWriter, sym: U32) {
+  if (sym <= 143u32) {
+    bw.pushBits(reverseBits((0x30u32 + sym).toU64(), 8u32), 8u32)
+  } else if (sym <= 255u32) {
+    bw.pushBits(reverseBits((0x190u32 + (sym - 144u32)).toU64(), 9u32), 9u32)
+  } else if (sym <= 279u32) {
+    bw.pushBits(reverseBits((sym - 256u32).toU64(), 7u32), 7u32)
+  } else {
+    bw.pushBits(reverseBits((0xc0u32 + (sym - 280u32)).toU64(), 8u32), 8u32)
+  }
+}
+
+// Write a length (3..=258) as fixed-Huffman symbol + LSB-first extra bits.
+private fun writeFixedLength(bw: &mut BitWriter, len: U64) {
+  if (len == 258u64) {
+    writeFixedLitLen(bw, 285u32)
+    return
+  }
+  if (len <= 10u64) {
+    writeFixedLitLen(bw, (257u64 + (len - 3u64)).truncU32())
+    return
+  }
+  if (len <= 18u64) {
+    val d = len - 11u64
+    writeFixedLitLen(bw, (265u64 + (d >> 1)).truncU32())
+    bw.pushBits(d & 1u64, 1u32)
+    return
+  }
+  if (len <= 34u64) {
+    val d = len - 19u64
+    writeFixedLitLen(bw, (269u64 + (d >> 2)).truncU32())
+    bw.pushBits(d & 3u64, 2u32)
+    return
+  }
+  if (len <= 66u64) {
+    val d = len - 35u64
+    writeFixedLitLen(bw, (273u64 + (d >> 3)).truncU32())
+    bw.pushBits(d & 7u64, 3u32)
+    return
+  }
+  if (len <= 130u64) {
+    val d = len - 67u64
+    writeFixedLitLen(bw, (277u64 + (d >> 4)).truncU32())
+    bw.pushBits(d & 15u64, 4u32)
+    return
+  }
+  val d = len - 131u64
+  writeFixedLitLen(bw, (281u64 + (d >> 5)).truncU32())
+  bw.pushBits(d & 31u64, 5u32)
+}
+
+// Write a distance (1..=32768) as 5-bit fixed-Huffman code + LSB-first extra bits.
+private fun writeFixedDistance(bw: &mut BitWriter, dist: U64) {
+  val x = dist - 1u64
+  if (x < 4u64) {
+    bw.pushBits(reverseBits(x, 5u32), 5u32)
+    return
+  }
+  var msb = 2u32
+  var probe = x >> 2
+  while (probe > 1u64 && msb < 15u32) decreases (15u32 - msb) {
+    probe = probe >> 1
+    msb = msb + 1u32
+  }
+  val extraBits = msb - 1u32
+  val code = (2u32 * msb).toU64() + ((x >> extraBits) & 1u64)
+  val extraMask = (1u64 << extraBits) - 1u64
+  bw.pushBits(reverseBits(code, 5u32), 5u32)
+  bw.pushBits(x & extraMask, extraBits)
+}
+
+private fun lzHash3(src: &Bytes, pos: U64): U64
+  requires pos + 2u64 < src.len
+{
+  val a = src[pos].toU64()
+  val b = src[pos + 1u64].toU64()
+  val c = src[pos + 2u64].toU64()
+  ((a * 257u64) ^ (b * 65537u64) ^ (c * 131u64)) & 4095u64
+}
+
+// RFC 1951 Stored-Block DEFLATE (BTYPE=00), splitting into <= 65535-byte blocks.
+private fun deflateStored(src: &Bytes): Bytes {
+  if (src.len == 0u64) {
+    var empty = Bytes.withCapacity(5u64)
+    empty.push(0x01u8) // BFINAL=1, BTYPE=00
+    empty.push(0x00u8)
+    empty.push(0x00u8)
+    empty.push(0xffu8)
+    empty.push(0xffu8)
+    return empty
+  }
+  val maxBlk = 65535u64
+  val blocks = (src.len + maxBlk - 1u64) / maxBlk
+  var out = Bytes.withCapacity(src.len + blocks * 5u64)
+  var pos = 0u64
+  while (pos < src.len) decreases (src.len - pos) {
+    val rem = src.len - pos
+    val take = if (rem > maxBlk) { maxBlk } else { rem }
+    val isFinal = pos + take >= src.len
+    out.push(if (isFinal) { 0x01u8 } else { 0x00u8 })
+    val len16 = take.truncU16()
+    val nlen16 = (~len16) & 0xffffu16
+    out.push((len16 & 0xffu16).truncU8())
+    out.push((len16 >> 8).truncU8())
+    out.push((nlen16 & 0xffu16).truncU8())
+    out.push((nlen16 >> 8).truncU8())
+    out.append(src.sub(pos, take))
+    pos = pos + take
+  }
+  out
+}
+
+// RFC 1951 Fixed-Huffman LZ77 DEFLATE (BTYPE=01, single final block).
+private fun deflateFixedHuffman(src: &Bytes): Bytes {
+  var bw = bitWriter(src.len + 16u64)
+  // BFINAL = 1 (bit 0), BTYPE = 01 (bits 1..2) -> 0b011 = 3u64
+  bw.pushBits(3u64, 3u32)
+
+  var head: Array<U64, 4096> = [0u64; 4096]
+  var pos = 0u64
+  val n = src.len
+  while (pos < n) decreases (n - pos) {
+    var bestLen = 0u64
+    var bestDist = 0u64
+    if (pos + 2u64 < n) {
+      val h = lzHash3(src, pos)
+      val prevPlus1 = head[h]
+      head[h] = pos + 1u64
+      if (prevPlus1 > 0u64) {
+        val prev = prevPlus1 - 1u64
+        val dist = pos - prev
+        if (dist >= 1u64 && dist <= 32768u64) {
+          val maxM = if (n - pos < 258u64) { n - pos } else { 258u64 }
+          var m = 0u64
+          while (m < maxM && prev + m < n && pos + m < n && src[prev + m] == src[pos + m]) decreases (maxM - m) {
+            m = m + 1u64
+          }
+          if (m >= 3u64) {
+            bestLen = m
+            bestDist = dist
+          }
+        }
+      }
+    }
+
+    if (bestLen >= 3u64) {
+      writeFixedLength(bw, bestLen)
+      writeFixedDistance(bw, bestDist)
+      // Update hash entries for intermediate positions inside the match (bounded)
+      val skipEnd = pos + bestLen
+      var k = pos + 1u64
+      while (k < skipEnd && k + 2u64 < n) decreases (skipEnd - k) {
+        head[lzHash3(src, k)] = k + 1u64
+        k = k + 1u64
+      }
+      pos = pos + bestLen
+    } else {
+      writeFixedLitLen(bw, src[pos].toU32())
+      pos = pos + 1u64
+    }
+  }
+
+  // End-of-block symbol 256
+  writeFixedLitLen(bw, 256u32)
+  bw.finish()
+}
+
+// ---- Public RFC 1952 gzip API -------------------------------------------------------------
+
+// Compress `plain` into a standard RFC 1952 gzip member (10-byte header + DEFLATE + CRC-32 + ISIZE).
+// Uses fixed-Huffman LZ77 when it shrinks the payload and falls back to RFC 1951 stored blocks
+// for incompressible data so output size is always bounded.
+fun grpcCompressGzip(plain: &Bytes): Bytes {
+  val deflated = if (plain.len == 0u64) {
+    deflateStored(plain)
+  } else {
+    val fixed = deflateFixedHuffman(plain)
+    val stored = deflateStored(plain)
+    if (fixed.len <= stored.len) { fixed } else { stored }
+  }
+
+  val crc = crc32Update(0u32, plain, 0u64, plain.len)
+  val isize = (plain.len & 0xffffffffu64).truncU32()
+
+  var out = Bytes.withCapacity(18u64 + deflated.len)
+  // 10-byte RFC 1952 gzip header
+  out.push(0x1fu8) // ID1
+  out.push(0x8bu8) // ID2
+  out.push(0x08u8) // CM = DEFLATE
+  out.push(0x00u8) // FLG = 0
+  out.push(0x00u8) // MTIME[0..3] = 0
+  out.push(0x00u8)
+  out.push(0x00u8)
+  out.push(0x00u8)
+  out.push(0x00u8) // XFL = 0
+  out.push(0xffu8) // OS = unknown
+  // DEFLATE stream
+  out.append(deflated)
+  // 8-byte trailer: CRC-32 (LE) + ISIZE (LE)
+  pushLe32(out, crc)
+  pushLe32(out, isize)
+  out
+}
+
+// Decompress an RFC 1952 gzip member using the verified `gzip` package.
+fun grpcDecompressGzip(compressed: &Bytes): Result<Bytes, String> {
+  val n = gzipSize(compressed)
+  if (gzipIsError(n)) {
+    return Err("invalid gzip stream (header/size error ${gzipErrorCode(n)})")
+  }
+  if (n > GRPC_MAX_FRAME_LEN.toU64()) {
+    return Err("gzip uncompressed size $n exceeds safety limit")
+  }
+  var out = Bytes.zeros(n)
+  var ws = Bytes.zeros(gzipWorkspaceSize())
+  val r = gunzip(out, compressed, ws)
+  if (gzipIsError(r)) {
+    return Err("gzip decompression failed (error code ${gzipErrorCode(r)})")
+  }
+  if (r != n) {
+    return Err("gzip decompressed length $r did not match ISIZE $n")
+  }
+  Ok(out)
+}
+
+// ---- Compressed gRPC 5-byte Frame Helpers -------------------------------------------------
+
+// Encode a 5-byte gRPC message frame, compressing the payload with gzip (flag=0x01) when `useGzip` is true.
+fun encodeGrpcFrameCompressed(payload: &Bytes, useGzip: Bool): Bytes {
+  if (!useGzip) {
+    return encodeGrpcFrame(payload, false)
+  }
+  val gz = grpcCompressGzip(payload)
+  encodeGrpcFrame(gz, true)
+}
+
+// Extract the plaintext payload from a decoded `GrpcFrame`, decompressing if `frame.compressed` is true.
+// `encoding` is the peer's `grpc-encoding` header value (e.g. "gzip", "identity", or "").
+fun decodeGrpcFrameDecompressed(frame: &GrpcFrame, encoding: &String): Result<Bytes, String> {
+  if (!frame.compressed) {
+    return Ok(frame.payload.share())
+  }
+  val enc = asciiLower(encoding)
+  if (enc == "gzip") {
+    return grpcDecompressGzip(frame.payload)
+  }
+  if (enc.utf8.len == 0u64 || enc == "identity") {
+    return Err("received compressed gRPC frame without a negotiated grpc-encoding")
+  }
+  Err("unsupported grpc-encoding: $encoding")
+}
+
+// Decode a 5-byte gRPC frame from `buf` at `pos` and decompress gzip if the compressed flag is set.
+fun decodeGrpcFrameGzip(frame: &GrpcFrame): Result<Bytes, String> =
+  decodeGrpcFrameDecompressed(frame, "gzip")

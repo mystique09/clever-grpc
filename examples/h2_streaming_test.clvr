@@ -1,0 +1,443 @@
+import clever_grpc.*
+
+// End-to-end OS TCP loopback HTTP/2 gRPC integration test for clever-grpc v0.2.0.
+//
+// Exercises:
+//   1. HTTP/2 24-byte connection preface + SETTINGS / SETTINGS ACK handshake
+//   2. Fluent GrpcClientBuilder (`grpcClient(url).header(...).gzip(true).timeoutMs(...).connectHttp2`)
+//      & GrpcServerBuilder / GrpcRouter dispatch
+//   3. Unary RPC over HTTP/2 with gzip compression (`compressed=1`, `grpc-encoding: gzip`)
+//   4. Server-Streaming RPC (3 streamed Protobuf messages + final `grpc-status: 0` trailer)
+//   5. Client-Streaming RPC (3 client Protobuf messages -> aggregated server response)
+//   6. Bidirectional Streaming RPC (interleaved client <-> server Protobuf messages on Stream 7
+//      + clean half-close `END_STREAM` + trailers)
+//   7. Unimplemented route dispatch (`GRPC_UNIMPLEMENTED` via `GrpcRouter`) + `GOAWAY`
+
+private fun fail(out: &mut Out, msg: &String): U8 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u8
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+private fun encodeTextMsg(seq: U32, text: &String): Bytes {
+  var w = protoWriter()
+  w.writeUInt32(1u32, seq)
+  w.writeString(2u32, text)
+  w.finish()
+}
+
+data TextMsg(val seq: U32, val text: String)
+
+private fun decodeTextMsg(raw: &Bytes): Result<TextMsg, String> {
+  var r = protoReader(raw)
+  var seq = 0u32
+  var text = ""
+  for (step in 0u64 until raw.len + 1u64) {
+    val nxt = r.nextField()
+    when (nxt) {
+      is ProtoFieldResult.End -> break
+      is ProtoFieldResult.Error -> return Err(nxt.reason.share())
+      is ProtoFieldResult.Field -> {
+        val f = nxt.field.share()
+        if (f.fieldNum == 1u32) { seq = f.asUInt32()? }
+        else if (f.fieldNum == 2u32) { text = f.asString()? }
+      }
+    }
+  }
+  Ok(TextMsg(seq, text))
+}
+
+private const ROUTE_UNARY_ECHO: U32 = 1u32
+private const ROUTE_SERVER_STREAM: U32 = 2u32
+private const ROUTE_CLIENT_STREAM: U32 = 3u32
+private const ROUTE_BIDI_CHAT: U32 = 4u32
+
+private fun runH2Loopback(net: &mut Net, rng: &mut Rng, out: &mut Out): U8 {
+  // 1. Build router + start HTTP/2 server on loopback ephemeral port
+  val builder = grpcServerBuilder()
+    .host("127.0.0.1")
+    .port(0u64)
+    .timeoutMs(5000u64)
+    .unary("/demo.StreamSvc/Echo", ROUTE_UNARY_ECHO)
+    .serverStream("/demo.StreamSvc/Watch", ROUTE_SERVER_STREAM)
+    .clientStream("/demo.StreamSvc/Sum", ROUTE_CLIENT_STREAM)
+    .bidiStream("/demo.StreamSvc/Chat", ROUTE_BIDI_CHAT)
+  val router = builder.router.clone()
+
+  val srvRes = builder.listenHttp2(net)
+  var srv = when (srvRes) {
+    is Ok -> srvRes.value
+    is Err -> return fail(out, "listenHttp2 failed: ${srvRes.error}")
+  }
+  val port = srv.port
+  pass(out, "H2Server listening on 127.0.0.1:$port (${router.routeCount()} routes)")
+
+  // 2. Connect HTTP/2 client via fluent GrpcClientBuilder with gzip enabled + default header
+  val url = "http://127.0.0.1:$port"
+  val cliRes = grpcClient(url)
+    .header("x-client-app", "clever-h2-v2")
+    .gzip(true)
+    .timeoutMs(5000u64)
+    .connectHttp2(net, rng)
+  var cli = when (cliRes) {
+    is Ok -> cliRes.value.share()
+    is Err -> { srv.close(net); return fail(out, "connectHttp2 failed: ${cliRes.error.format()}") }
+  }
+
+  // Server accepts TCP connection, validates 24-byte HTTP/2 preface, exchanges SETTINGS
+  val accRes = h2ServerAccept(net, srv)
+  var srvConn = when (accRes) {
+    is Ok -> accRes.value.share()
+    is Err -> { cli.close(net); srv.close(net); return fail(out, "h2ServerAccept failed: ${accRes.error}") }
+  }
+  pass(out, "HTTP/2 connection preface & SETTINGS exchange succeeded")
+
+  // ---- Test 1: Unary RPC with gzip compression (compressed=1) ----
+  val bigText = "clever-grpc-gzip-test-clever-grpc-gzip-test-clever-grpc-gzip-test-clever-grpc-gzip-test"
+  val req1 = encodeTextMsg(42u32, bigText)
+  var callMeta = emptyMetadata()
+  callMeta.insert("x-trace-id", "h2-unary-1")
+
+  val s1Res = cli.sendUnary(net, "demo.StreamSvc", "Echo", req1, callMeta)
+  val sid1 = when (s1Res) {
+    is Ok -> s1Res.value
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "sendUnary failed: ${s1Res.error.format()}") }
+  }
+  if (sid1 != 1u32) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "expected first client stream ID = 1, got $sid1")
+  }
+
+  val rpc1Res = srvConn.serverAcceptRpc(net)
+  val rpc1 = when (rpc1Res) {
+    is Ok -> rpc1Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverAcceptRpc 1 failed: ${rpc1Res.error}") }
+  }
+  val route1 = router.matchPath(rpc1.path)
+  val appHdr = rpc1.headers.get("x-client-app") ?: ""
+  val traceHdr = rpc1.headers.get("x-trace-id") ?: ""
+  if (route1 == null || route1.routeId != ROUTE_UNARY_ECHO || rpc1.reqEncoding != "gzip" ||
+    appHdr != "clever-h2-v2" || traceHdr != "h2-unary-1") {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "unary route/header mismatch: path=${rpc1.path} enc=${rpc1.reqEncoding} app=$appHdr")
+  }
+
+  val srvMsg1Res = srvConn.serverRecvMsg(net, rpc1.streamId)
+  val srvMsg1Opt = when (srvMsg1Res) {
+    is Ok -> srvMsg1Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverRecvMsg 1 failed: ${srvMsg1Res.error}") }
+  }
+  if (srvMsg1Opt == null) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "server got EOF before unary message")
+  }
+  val decReq1Res = decodeTextMsg(srvMsg1Opt)
+  val decReq1 = when (decReq1Res) {
+    is Ok -> decReq1Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "decode unary req failed: ${decReq1Res.error}") }
+  }
+  if (decReq1.seq != 42u32 || decReq1.text != bigText) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "unary gzip request body mismatch")
+  }
+
+  val reply1 = encodeTextMsg(100u32, "echo:${decReq1.text}")
+  var rHdrs1 = emptyMetadata()
+  rHdrs1.insert("x-server", "clever-h2")
+  var rTrs1 = emptyMetadata()
+  rTrs1.insert("x-compression", "gzip")
+  val fin1 = srvConn.serverFinishUnary(net, rpc1.streamId, reply1, rHdrs1, grpcOk(), rTrs1, true)
+  when (fin1) {
+    is Ok -> {}
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverFinishUnary failed: ${fin1.error}") }
+  }
+
+  val cliResp1Res = cli.recvUnary(net, sid1)
+  val cliResp1 = when (cliResp1Res) {
+    is Ok -> cliResp1Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "recvUnary failed: ${cliResp1Res.error.format()}") }
+  }
+  val decResp1Res = decodeTextMsg(cliResp1.payload)
+  val decResp1 = when (decResp1Res) {
+    is Ok -> decResp1Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "decode unary resp failed: ${decResp1Res.error}") }
+  }
+  val srvHdr1 = cliResp1.headers.get("x-server") ?: ""
+  val compTr1 = cliResp1.trailers.get("x-compression") ?: ""
+  if (decResp1.seq != 100u32 || decResp1.text != "echo:$bigText" || srvHdr1 != "clever-h2" || compTr1 != "gzip") {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "unary gzip response mismatch")
+  }
+  pass(out, "HTTP/2 Unary RPC with gzip compression (Stream 1, compressed=1)")
+
+  // ---- Test 2: Server-Streaming RPC (3 streamed Protobuf messages + trailer) ----
+  val ssOpenRes = cli.openServerStream(net, "demo.StreamSvc", "Watch", encodeTextMsg(1u32, "sub"), emptyMetadata())
+  var ss = when (ssOpenRes) {
+    is Ok -> ssOpenRes.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "openServerStream failed: ${ssOpenRes.error.format()}") }
+  }
+  if (ss.streamId != 3u32) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "expected Stream 3 for server-streaming, got ${ss.streamId}")
+  }
+
+  val rpc2Res = srvConn.serverAcceptRpc(net)
+  val rpc2 = when (rpc2Res) {
+    is Ok -> rpc2Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverAcceptRpc 2 failed: ${rpc2Res.error}") }
+  }
+  val route2 = router.matchPath(rpc2.path)
+  if (route2 == null || route2.routeId != ROUTE_SERVER_STREAM) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "server-stream route mismatch: ${rpc2.path}")
+  }
+  val subMsgRes = srvConn.serverRecvMsg(net, rpc2.streamId)
+  when (subMsgRes) {
+    is Ok -> {}
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverRecvMsg 2 failed: ${subMsgRes.error}") }
+  }
+
+  // Server sends headers + 3 streamed messages + final grpc-status: 0 trailer
+  val sh2 = srvConn.serverSendHeaders(net, rpc2.streamId, emptyMetadata(), true)
+  when (sh2) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, sh2.error) } }
+  for (idx in 1u32 until 4u32) {
+    val sm = srvConn.serverSendMsg(net, rpc2.streamId, encodeTextMsg(idx, "event-$idx"), true)
+    when (sm) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, sm.error) } }
+  }
+  var tr2 = emptyMetadata()
+  tr2.insert("x-event-count", "3")
+  val st2 = srvConn.serverSendTrailers(net, rpc2.streamId, grpcOk(), tr2)
+  when (st2) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, st2.error) } }
+
+  // Client receives all 3 streamed messages then clean EOF
+  var receivedEvents = 0u32
+  for (idx in 1u32 until 4u32) {
+    val evRes = ss.recvMsg(cli, net)
+    val evOpt = when (evRes) {
+      is Ok -> evRes.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "ss.recvMsg failed: ${evRes.error.format()}") }
+    }
+    if (evOpt == null) {
+      srvConn.close(net); cli.close(net); srv.close(net)
+      return fail(out, "server-stream ended early at event $idx")
+    }
+    val dRes = decodeTextMsg(evOpt)
+    val d = when (dRes) {
+      is Ok -> dRes.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, dRes.error) }
+    }
+    if (d.seq != idx || d.text != "event-$idx") {
+      srvConn.close(net); cli.close(net); srv.close(net)
+      return fail(out, "server-stream event mismatch: got seq=${d.seq} text=${d.text}")
+    }
+    receivedEvents = receivedEvents + 1u32
+  }
+  val eof2 = ss.recvMsg(cli, net)
+  val eof2Ok = when (eof2) {
+    is Ok -> {
+      val v = eof2.value.share()
+      v == null && ss.status.isOk() && (ss.trailers.get("x-event-count") ?: "") == "3"
+    }
+    is Err -> false
+  }
+  if (receivedEvents != 3u32 || !eof2Ok) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "server-stream EOF/trailer verification failed")
+  }
+  pass(out, "HTTP/2 Server-Streaming RPC (Stream 3: 3 gzip Protobuf messages + grpc-status: 0 trailer)")
+
+  // ---- Test 3: Client-Streaming RPC (3 client messages -> 1 aggregated reply) ----
+  val csOpenRes = cli.openClientStream(net, "demo.StreamSvc", "Sum", emptyMetadata())
+  var cs = when (csOpenRes) {
+    is Ok -> csOpenRes.value
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "openClientStream failed: ${csOpenRes.error.format()}") }
+  }
+  val cs1 = cs.sendMsg(cli, net, encodeTextMsg(10u32, "a"))
+  val cs2 = cs.sendMsg(cli, net, encodeTextMsg(25u32, "b"))
+  val cs3 = cs.sendMsg(cli, net, encodeTextMsg(65u32, "c"))
+  val csClose = cs.closeSend(cli, net)
+  val csSendOk = when (cs1) { is Ok -> true; is Err -> false } &&
+    when (cs2) { is Ok -> true; is Err -> false } &&
+    when (cs3) { is Ok -> true; is Err -> false } &&
+    when (csClose) { is Ok -> true; is Err -> false }
+  if (!csSendOk) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "client-stream sendMsg/closeSend failed")
+  }
+
+  val rpc3Res = srvConn.serverAcceptRpc(net)
+  val rpc3 = when (rpc3Res) {
+    is Ok -> rpc3Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverAcceptRpc 3 failed: ${rpc3Res.error}") }
+  }
+  var totalSum = 0u32
+  for (step in 0u64 until 16u64) {
+    val cmRes = srvConn.serverRecvMsg(net, rpc3.streamId)
+    val cmOpt = when (cmRes) {
+      is Ok -> cmRes.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, cmRes.error) }
+    }
+    if (cmOpt == null) { break }
+    val dmRes = decodeTextMsg(cmOpt)
+    when (dmRes) {
+      is Ok -> totalSum = totalSum + dmRes.value.seq
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, dmRes.error) }
+    }
+  }
+  val fin3 = srvConn.serverFinishUnary(net, rpc3.streamId, encodeTextMsg(totalSum, "sum"), emptyMetadata(), grpcOk(), emptyMetadata(), false)
+  when (fin3) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, fin3.error) } }
+
+  val csRespRes = cs.finish(cli, net)
+  val csResp = when (csRespRes) {
+    is Ok -> csRespRes.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "cs.finish failed: ${csRespRes.error.format()}") }
+  }
+  val sumDec = decodeTextMsg(csResp.payload)
+  val sumOk = when (sumDec) {
+    is Ok -> sumDec.value.seq == 100u32 && sumDec.value.text == "sum"
+    is Err -> false
+  }
+  if (!sumOk) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "client-stream aggregated sum mismatch (expected 100)")
+  }
+  pass(out, "HTTP/2 Client-Streaming RPC (Stream 5: 3 client messages -> sum=100)")
+
+  // ---- Test 4: Bidirectional Streaming RPC (interleaved ping <-> pong on Stream 7) ----
+  val bidiOpenRes = cli.openBidiStream(net, "demo.StreamSvc", "Chat", emptyMetadata())
+  var bidi = when (bidiOpenRes) {
+    is Ok -> bidiOpenRes.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "openBidiStream failed: ${bidiOpenRes.error.format()}") }
+  }
+  if (bidi.streamId != 7u32) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "expected Stream 7 for bidi streaming, got ${bidi.streamId}")
+  }
+
+  val rpc4Res = srvConn.serverAcceptRpc(net)
+  val rpc4 = when (rpc4Res) {
+    is Ok -> rpc4Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "serverAcceptRpc 4 failed: ${rpc4Res.error}") }
+  }
+  val sh4 = srvConn.serverSendHeaders(net, rpc4.streamId, emptyMetadata(), false)
+  when (sh4) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, sh4.error) } }
+
+  // 3 interleaved client -> server -> client rounds on the SAME HTTP/2 stream!
+  for (round in 1u32 until 4u32) {
+    val bs = bidi.sendMsg(cli, net, encodeTextMsg(round, "ping-$round"))
+    when (bs) {
+      is Ok -> {}
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "bidi.sendMsg $round failed: ${bs.error.format()}") }
+    }
+    val sr = srvConn.serverRecvMsg(net, rpc4.streamId)
+    val sOpt = when (sr) {
+      is Ok -> sr.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, sr.error) }
+    }
+    if (sOpt == null) {
+      srvConn.close(net); cli.close(net); srv.close(net)
+      return fail(out, "bidi server got unexpected EOF at round $round")
+    }
+    val inMsgRes = decodeTextMsg(sOpt)
+    val inMsg = when (inMsgRes) {
+      is Ok -> inMsgRes.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, inMsgRes.error) }
+    }
+    val ssResp = srvConn.serverSendMsg(net, rpc4.streamId, encodeTextMsg(inMsg.seq * 10u32, "pong:${inMsg.text}"), false)
+    when (ssResp) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, ssResp.error) } }
+
+    val cr = bidi.recvMsg(cli, net)
+    val cOpt = when (cr) {
+      is Ok -> cr.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, "bidi.recvMsg $round failed: ${cr.error.format()}") }
+    }
+    if (cOpt == null) {
+      srvConn.close(net); cli.close(net); srv.close(net)
+      return fail(out, "bidi client got unexpected EOF at round $round")
+    }
+    val outMsgRes = decodeTextMsg(cOpt)
+    val outMsg = when (outMsgRes) {
+      is Ok -> outMsgRes.value.share()
+      is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, outMsgRes.error) }
+    }
+    if (outMsg.seq != round * 10u32 || outMsg.text != "pong:ping-$round") {
+      srvConn.close(net); cli.close(net); srv.close(net)
+      return fail(out, "bidi round $round mismatch: got ${outMsg.seq} ${outMsg.text}")
+    }
+  }
+
+  // Client half-closes send -> server observes EOF -> server sends final trailers -> client finishes
+  val bc = bidi.closeSend(cli, net)
+  when (bc) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, bc.error.format()) } }
+  val srvEof4 = srvConn.serverRecvMsg(net, rpc4.streamId)
+  val srvEof4Ok = when (srvEof4) { is Ok -> { val v = srvEof4.value.share(); v == null }; is Err -> false }
+  if (!srvEof4Ok) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "bidi server did not observe client END_STREAM")
+  }
+  var tr4 = emptyMetadata()
+  tr4.insert("x-bidi-rounds", "3")
+  val st4 = srvConn.serverSendTrailers(net, rpc4.streamId, grpcOk(), tr4)
+  when (st4) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, st4.error) } }
+
+  val finStatus4 = bidi.finish(cli, net)
+  val bidiOk = when (finStatus4) {
+    is Ok -> finStatus4.value.isOk() && (bidi.trailers.get("x-bidi-rounds") ?: "") == "3"
+    is Err -> false
+  }
+  if (!bidiOk) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "bidi finish trailers verification failed")
+  }
+  pass(out, "HTTP/2 Bidirectional Streaming RPC (Stream 7: 3 interleaved ping/pong rounds + END_STREAM + trailers)")
+
+  // ---- Test 5: Unimplemented route dispatch via GrpcRouter + GOAWAY ----
+  val s5Res = cli.sendUnary(net, "demo.StreamSvc", "DoesNotExist", Bytes(), emptyMetadata())
+  val sid5 = when (s5Res) {
+    is Ok -> s5Res.value
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, s5Res.error.format()) }
+  }
+  val rpc5Res = srvConn.serverAcceptRpc(net)
+  val rpc5 = when (rpc5Res) {
+    is Ok -> rpc5Res.value.share()
+    is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, rpc5Res.error) }
+  }
+  if (router.matchPath(rpc5.path) != null) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "expected unimplemented route to return null")
+  }
+  val u5 = h2SendUnimplemented(srvConn, net, rpc5.streamId, rpc5.path)
+  when (u5) { is Ok -> {}; is Err -> { srvConn.close(net); cli.close(net); srv.close(net); return fail(out, u5.error) } }
+
+  val r5 = cli.recvUnary(net, sid5)
+  val unimplOk = when (r5) {
+    is Ok -> false
+    is Err -> r5.error.code == GRPC_UNIMPLEMENTED
+  }
+  if (!unimplOk) {
+    srvConn.close(net); cli.close(net); srv.close(net)
+    return fail(out, "expected GRPC_UNIMPLEMENTED for unknown route")
+  }
+  pass(out, "HTTP/2 GrpcRouter unimplemented route propagation (Stream 9 -> GRPC_UNIMPLEMENTED)")
+
+  srvConn.sendGoaway(net, sid5, H2_ERR_NO_ERROR, b"shutdown")
+  srvConn.close(net)
+  cli.close(net)
+  srv.close(net)
+  pass(out, "ALL CLEVER-GRPC v0.2.0 HTTP/2 STREAMING LOOPBACK TESTS PASSED")
+  0u8
+}
+
+fun main(io: Io): U8 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  runH2Loopback(net, rng, out)
+}

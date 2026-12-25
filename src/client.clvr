@@ -278,16 +278,20 @@ private fun isReservedHttpHeader(lowerKey: &String): Bool =
 data GrpcWebClient(
   val endpoint: GrpcUrl,
   val stream: GrpcStream,
-  val timeoutMs: U64
+  val timeoutMs: U64,
+  val useGzip: Bool,
+  val defaultHeaders: GrpcMetadata
 )
 
-fun grpcWebConnectTls(
+fun grpcWebConnectConfigured(
   net: &mut Net,
   rng: &mut Rng,
   url: &String,
   caAnchors: &Buf<Bytes>,
   nowSecs: U64,
-  timeoutMs: U64
+  timeoutMs: U64,
+  useGzip: Bool,
+  defaultHeaders: &GrpcMetadata
 ): Result<GrpcWebClient, GrpcStatus> {
   val epRes = parseGrpcUrl(url)
   val ep = when (epRes) {
@@ -299,8 +303,18 @@ fun grpcWebConnectTls(
     is Ok -> stRes.value.share()
     is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, stRes.error.share()))
   }
-  Ok(GrpcWebClient(ep, stream, timeoutMs))
+  Ok(GrpcWebClient(ep, stream, timeoutMs, useGzip, defaultHeaders.clone()))
 }
+
+fun grpcWebConnectTls(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &String,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<GrpcWebClient, GrpcStatus> =
+  grpcWebConnectConfigured(net, rng, url, caAnchors, nowSecs, timeoutMs, false, emptyMetadata())
 
 fun grpcWebConnect(
   net: &mut Net,
@@ -313,7 +327,7 @@ fun grpcWebConnect(
 
 fun GrpcWebClient.close(&mut this, net: &mut Net) {
   var st = this.stream.share()
-  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs, this.useGzip, this.defaultHeaders.clone())
   st.close(net)
 }
 
@@ -349,7 +363,7 @@ fun GrpcWebClient.sendUnaryRaw(
   metadata: &GrpcMetadata,
   useText: Bool
 ): Result<Bool, GrpcStatus> {
-  val frame = encodeGrpcFrame(reqBytes, false)
+  val frame = encodeGrpcFrameCompressed(reqBytes, this.useGzip)
   val body = if (useText) { encodeGrpcWebText(frame) } else { frame }
   val contentType = if (useText) { CONTENT_TYPE_GRPC_WEB_TEXT } else { CONTENT_TYPE_GRPC_WEB_PROTO }
   val rpcPath = buildRpcPath(this.endpoint.basePath, service, method)
@@ -369,11 +383,24 @@ fun GrpcWebClient.sendUnaryRaw(
   sb.add(contentType)
   sb.add("\r\n")
   sb.add("X-Grpc-Web: 1\r\n")
-  sb.add("X-User-Agent: clever-grpc/0.1.0\r\n")
+  sb.add("X-User-Agent: clever-grpc/0.2.0\r\n")
+  sb.add("grpc-accept-encoding: identity,gzip\r\n")
+  if (this.useGzip) {
+    sb.add("grpc-encoding: gzip\r\n")
+  }
   sb.add("Connection: keep-alive\r\n")
   sb.add("Content-Length: ")
   sb.addU64(body.len)
   sb.add("\r\n")
+  for (i in 0u64 until this.defaultHeaders.entries.len) {
+    val k = asciiLower(this.defaultHeaders.entries[i].key)
+    if (!isReservedHttpHeader(k)) {
+      sb.add(k)
+      sb.add(": ")
+      sb.add(this.defaultHeaders.entries[i].value)
+      sb.add("\r\n")
+    }
+  }
   for (i in 0u64 until metadata.entries.len) {
     val k = asciiLower(metadata.entries[i].key)
     if (!isReservedHttpHeader(k)) {
@@ -389,22 +416,48 @@ fun GrpcWebClient.sendUnaryRaw(
   wire.append(body)
 
   var st = this.stream.share()
-  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  val gzipFlag = this.useGzip
+  val defHdrs = this.defaultHeaders.clone()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs, gzipFlag, defHdrs.clone())
   val wr = st.writeAll(net, wire)
-  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs, gzipFlag, defHdrs)
   when (wr) {
     is Ok -> Ok(true)
     is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, wr.error.share()))
   }
 }
 
-// Receive and decode a gRPC-Web unary response (handles binary, text, and trailers-only responses).
-fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcResponse, GrpcStatus> {
+data GrpcWebServerStream(
+  val messages: Buf<Bytes>,
+  val index: U64,
+  val headers: GrpcMetadata,
+  val trailers: GrpcMetadata,
+  val status: GrpcStatus
+)
+
+fun GrpcWebServerStream.nextMsg(&mut this): Bytes? {
+  if (this.index >= this.messages.len) { return null }
+  val msg = this.messages[this.index].share()
+  var msgs = Buf<Bytes>()
+  for (i in 0u64 until this.messages.len) {
+    msgs.push(this.messages[i].share())
+  }
+  this = GrpcWebServerStream(msgs, this.index + 1u64, this.headers.clone(), this.trailers.clone(), this.status.clone())
+  msg
+}
+
+fun GrpcWebServerStream.remaining(&this): U64 =
+  if (this.index < this.messages.len) { this.messages.len - this.index } else { 0u64 }
+
+// Receive and decode a gRPC-Web multi-frame server-streaming response (binary, text, gzip, or trailers-only).
+fun GrpcWebClient.recvServerStreamResponse(&mut this, net: &mut Net): Result<GrpcWebServerStream, GrpcStatus> {
   var st = this.stream.share()
   val timeoutMs = this.timeoutMs
-  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs)
+  val gzipFlag = this.useGzip
+  val defHdrs = this.defaultHeaders.clone()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs, gzipFlag, defHdrs.clone())
   val msgRes = readHttpMessage(st, net, timeoutMs)
-  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs, gzipFlag, defHdrs)
 
   val msg = when (msgRes) {
     is Ok -> msgRes.value.share()
@@ -429,7 +482,7 @@ fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcRespon
     if (code != GRPC_OK) {
       return Err(GrpcStatus(code, decodedMsg))
     }
-    return Ok(GrpcResponse(Bytes(), msg.headers.clone(), emptyMetadata()))
+    return Ok(GrpcWebServerStream(Buf<Bytes>(), 0u64, msg.headers.clone(), emptyMetadata(), grpcOk()))
   }
 
   val ctOpt = msg.headers.get("content-type")
@@ -449,7 +502,9 @@ fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcRespon
     msg.body.share()
   }
 
-  val parsedRes = decodeGrpcWebBody(binBody)
+  val encOpt = msg.headers.get("grpc-encoding")
+  val encoding = if (encOpt != null) { encOpt } else { "" }
+  val parsedRes = decodeGrpcWebStreamBody(binBody, encoding)
   val parsed = when (parsedRes) {
     is Ok -> parsedRes.value.share()
     is Err -> return Err(GrpcStatus(GRPC_INTERNAL, parsedRes.error.share()))
@@ -459,10 +514,9 @@ fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcRespon
     if (!parsed.status.isOk()) {
       return Err(parsed.status.clone())
     }
-    return Ok(GrpcResponse(parsed.payload.share(), msg.headers.clone(), parsed.trailers.clone()))
+    return Ok(GrpcWebServerStream(parsed.messages.share(), 0u64, msg.headers.clone(), parsed.trailers.clone(), parsed.status.clone()))
   }
 
-  // Fallback: grpc-status carried in HTTP headers alongside a data frame
   if (hdrStatusOpt != null) {
     val hdrStatus = hdrStatusOpt.share()
     val pr = parseU64(hdrStatus, 10u32)
@@ -475,10 +529,30 @@ fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcRespon
     if (code != GRPC_OK) {
       return Err(GrpcStatus(code, decodedMsg))
     }
-    return Ok(GrpcResponse(parsed.payload.share(), msg.headers.clone(), emptyMetadata()))
+    return Ok(GrpcWebServerStream(parsed.messages.share(), 0u64, msg.headers.clone(), emptyMetadata(), grpcOk()))
   }
 
   Err(GrpcStatus(GRPC_INTERNAL, "gRPC-Web response missing grpc-status trailer"))
+}
+
+// Perform a gRPC-Web server-streaming call (returns decoded multi-frame stream + trailers).
+fun GrpcWebClient.serverStreamCall(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<GrpcWebServerStream, GrpcStatus> {
+  this.sendUnaryRequest(net, service, method, reqBytes, metadata)?
+  this.recvServerStreamResponse(net)
+}
+
+// Receive and decode a gRPC-Web unary response (handles binary, text, gzip, and trailers-only responses).
+fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcResponse, GrpcStatus> {
+  val st = this.recvServerStreamResponse(net)?
+  val payload = if (st.messages.len > 0u64) { st.messages[st.messages.len - 1u64].share() } else { Bytes() }
+  Ok(GrpcResponse(payload, st.headers.clone(), st.trailers.clone()))
 }
 
 // Send a binary `application/grpc-web+proto` request without waiting for the reply yet.
@@ -555,9 +629,11 @@ fun GrpcWebClient.sendOptionsPreflight(
   sb.add("Content-Length: 0\r\n\r\n")
 
   var st = this.stream.share()
-  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  val gzipFlag = this.useGzip
+  val defHdrs = this.defaultHeaders.clone()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs, gzipFlag, defHdrs.clone())
   val wr = st.writeAll(net, sb.build().utf8)
-  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs, gzipFlag, defHdrs)
   when (wr) {
     is Ok -> Ok(true)
     is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, wr.error.share()))
@@ -567,9 +643,11 @@ fun GrpcWebClient.sendOptionsPreflight(
 fun GrpcWebClient.recvRawHttp(&mut this, net: &mut Net): Result<HttpMessage, GrpcStatus> {
   var st = this.stream.share()
   val timeoutMs = this.timeoutMs
-  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs)
+  val gzipFlag = this.useGzip
+  val defHdrs = this.defaultHeaders.clone()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs, gzipFlag, defHdrs.clone())
   val msgRes = readHttpMessage(st, net, timeoutMs)
-  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs, gzipFlag, defHdrs)
   when (msgRes) {
     is Ok -> Ok(msgRes.value.share())
     is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, msgRes.error.share()))
@@ -716,10 +794,9 @@ fun grpcWebReadRequestOnConn(net: &mut Net, conn: U64, timeoutMs: U64): Result<G
     val dec = tryDecodeGrpcFrame(binBody, 0u64)
     when (dec) {
       is GrpcFrameDecode.Frame -> {
-        if (dec.frame.compressed) {
-          return Err("compressed gRPC-Web request frames are not supported without a compressor")
-        }
-        payload = dec.frame.payload.share()
+        val encOpt = httpMsg.headers.get("grpc-encoding")
+        val encoding = if (encOpt != null) { encOpt } else { "" }
+        payload = decodeGrpcFrameDecompressed(dec.frame, encoding)?
       }
       is GrpcFrameDecode.Incomplete -> return Err("incomplete gRPC-Web request frame")
       is GrpcFrameDecode.Error -> return Err(dec.reason.share())
@@ -827,6 +904,52 @@ fun grpcWebSendError(
   wire.append(body)
   if (!grpcSendAllRaw(net, req.conn, wire)) {
     return Err("failed sending gRPC-Web error response")
+  }
+  Ok(true)
+}
+
+// Send a multi-frame gRPC-Web server-streaming response (N frames + 0x80 trailer, optional gzip).
+fun grpcWebSendStreamResponse(
+  net: &mut Net,
+  req: &GrpcWebRequest,
+  messages: &Buf<Bytes>,
+  respHeaders: &GrpcMetadata,
+  status: &GrpcStatus,
+  respTrailers: &GrpcMetadata,
+  useGzip: Bool
+): Result<Bool, String> {
+  val binFrames = encodeGrpcWebStreamBody(messages, status, respTrailers, useGzip)
+  val body = if (req.isText) { encodeGrpcWebText(binFrames) } else { binFrames }
+  val contentType = if (req.isText) { CONTENT_TYPE_GRPC_WEB_TEXT } else { CONTENT_TYPE_GRPC_WEB_PROTO }
+
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 200 OK\r\n")
+  sb.add("Content-Type: ")
+  sb.add(contentType)
+  sb.add("\r\n")
+  if (useGzip) {
+    sb.add("grpc-encoding: gzip\r\n")
+  }
+  sb.add("Content-Length: ")
+  sb.addU64(body.len)
+  sb.add("\r\n")
+  sb.add("Connection: keep-alive\r\n")
+  appendCorsHeaders(sb)
+  for (i in 0u64 until respHeaders.entries.len) {
+    val k = asciiLower(respHeaders.entries[i].key)
+    if (!isReservedHttpHeader(k)) {
+      sb.add(k)
+      sb.add(": ")
+      sb.add(respHeaders.entries[i].value)
+      sb.add("\r\n")
+    }
+  }
+  sb.add("\r\n")
+
+  var wire = sb.build().utf8
+  wire.append(body)
+  if (!grpcSendAllRaw(net, req.conn, wire)) {
+    return Err("failed sending gRPC-Web stream response")
   }
   Ok(true)
 }

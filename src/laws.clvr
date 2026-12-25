@@ -525,3 +525,285 @@ law grpc_url_parser_cases(): {
   }
   ok1 && ok2 && ok3 && ok4
 }
+
+// ---- v0.2.0: Gzip RFC 1952 Compression & Compressed gRPC Frame laws -----------------------
+
+law grpc_gzip_roundtrip(plain: Bytes): {
+  val gz = grpcCompressGzip(plain)
+  val hdrOk = gz.len >= 18u64 && gz[0u64] == 0x1fu8 && gz[1u64] == 0x8bu8 && gz[2u64] == 0x08u8
+  val dec = grpcDecompressGzip(gz)
+  val decOk = when (dec) {
+    is Ok -> dec.value == plain
+    is Err -> false
+  }
+  hdrOk && decOk
+}
+
+law grpc_gzip_compresses_repetitive_payload(): {
+  var plain = Bytes()
+  for (i in 0u64 until 24u64) {
+    plain.append(b"clever-grpc-protobuf-gzip-payload---")
+  }
+  val gz = grpcCompressGzip(plain)
+  val dec = grpcDecompressGzip(gz)
+  val decOk = when (dec) {
+    is Ok -> dec.value == plain
+    is Err -> false
+  }
+  gz.len < plain.len && decOk
+}
+
+law grpc_compressed_frame_roundtrip(payload: Bytes, useGzip: Bool): {
+  val wire = encodeGrpcFrameCompressed(payload, useGzip)
+  val decF = tryDecodeGrpcFrame(wire, 0u64)
+  when (decF) {
+    is GrpcFrameDecode.Frame -> {
+      val f = decF.frame.share()
+      val enc = if (useGzip) { "gzip" } else { "identity" }
+      val plainRes = decodeGrpcFrameDecompressed(f, enc)
+      val plainOk = when (plainRes) {
+        is Ok -> plainRes.value == payload
+        is Err -> false
+      }
+      decF.nextPos == wire.len && f.compressed == useGzip && plainOk
+    }
+    else -> false
+  }
+}
+
+law grpc_web_multiframe_server_stream_roundtrip(): {
+  var msgs = Buf<Bytes>()
+  msgs.push(b"frame-one-frame-one-frame-one")
+  msgs.push(b"frame-two-frame-two-frame-two")
+  msgs.push(b"frame-three-frame-three-frame-three")
+  var tr = emptyMetadata()
+  tr.insert("x-stream-id", "s-42")
+
+  val bodyGz = encodeGrpcWebStreamBody(msgs, grpcOk(), tr, true)
+  val decGz = decodeGrpcWebStreamBody(bodyGz, "gzip")
+  val okGz = when (decGz) {
+    is Ok -> {
+      val s = decGz.value.share()
+      s.hasTrailers && s.status.isOk() && s.messages.len == 3u64 &&
+        s.messages[0u64] == b"frame-one-frame-one-frame-one" &&
+        s.messages[1u64] == b"frame-two-frame-two-frame-two" &&
+        s.messages[2u64] == b"frame-three-frame-three-frame-three" &&
+        (s.trailers.get("x-stream-id") ?: "") == "s-42"
+    }
+    is Err -> false
+  }
+
+  val bodyRaw = encodeGrpcWebStreamBody(msgs, grpcOk(), tr, false)
+  val decRaw = decodeGrpcWebStreamBody(bodyRaw, "identity")
+  val okRaw = when (decRaw) {
+    is Ok -> decRaw.value.messages.len == 3u64 && decRaw.value.hasTrailers
+    is Err -> false
+  }
+  okGz && okRaw
+}
+
+// ---- v0.2.0: HPACK (RFC 7541) laws & Appendix C test vectors ------------------------------
+
+law hpack_int_prefix_roundtrip(v: U64): {
+  // Keep value within 62 bits so adding maxPrefix never overflows U64
+  val x = v & 0x3fffffffffffffffu64
+  var ok = true
+  for (pb in 4u32 until 8u32) {
+    var buf = Bytes()
+    hpackEncodeInt(buf, pb.truncU8(), 0u8, x)
+    val dec = hpackDecodeInt(buf, 0u64, pb.truncU8())
+    when (dec) {
+      is Ok -> {
+        if (dec.value.value != x || dec.value.nextPos != buf.len) { ok = false }
+      }
+      is Err -> ok = false
+    }
+  }
+  ok
+}
+
+law hpack_int_rfc7541_c1_vectors(): {
+  // RFC 7541 C.1.1: 10 with 5-bit prefix -> 0x0a
+  var b1 = Bytes()
+  hpackEncodeInt(b1, 5u8, 0u8, 10u64)
+  // RFC 7541 C.1.2: 1337 with 5-bit prefix -> 0x1f 0x9a 0x0a
+  var b2 = Bytes()
+  hpackEncodeInt(b2, 5u8, 0u8, 1337u64)
+  // RFC 7541 C.1.3: 42 with 8-bit prefix -> 0x2a
+  var b3 = Bytes()
+  hpackEncodeInt(b3, 8u8, 0u8, 42u64)
+
+  val d2 = hpackDecodeInt(b"\x1f\x9a\x0a", 0u64, 5u8)
+  val d2Ok = when (d2) {
+    is Ok -> d2.value.value == 1337u64 && d2.value.nextPos == 3u64
+    is Err -> false
+  }
+  b1 == b"\x0a" && b2 == b"\x1f\x9a\x0a" && b3 == b"\x2a" && d2Ok
+}
+
+law hpack_huffman_roundtrip(raw: Bytes): {
+  val enc = hpackHuffmanEncode(raw)
+  val dec = hpackHuffmanDecode(enc)
+  when (dec) {
+    is Ok -> dec.value == raw
+    is Err -> false
+  }
+}
+
+law hpack_huffman_rfc7541_c4_vectors(): {
+  // RFC 7541 Appendix C.4.1 & C.4.2 exact Huffman byte sequences
+  val eHost = hpackHuffmanEncode(b"www.example.com")
+  val eNoCache = hpackHuffmanEncode(b"no-cache")
+  val eKey = hpackHuffmanEncode(b"custom-key")
+  val eVal = hpackHuffmanEncode(b"custom-value")
+
+  val dHost = hpackHuffmanDecode(b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff")
+  val hostOk = when (dHost) { is Ok -> dHost.value == b"www.example.com"; is Err -> false }
+
+  eHost == b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff" &&
+    eNoCache == b"\xa8\xeb\x10\x64\x9c\xbf" &&
+    eKey == b"\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f" &&
+    eVal == b"\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf" &&
+    hostOk
+}
+
+law hpack_rfc7541_c2_and_c4_vectors(): {
+  // RFC 7541 C.2.1: Literal Header Field with Indexing (custom-key: custom-header)
+  var d1 = hpackDecoder()
+  val r1 = d1.decode(b"\x40\x0acustom-key\x0dcustom-header")
+  val ok1 = when (r1) {
+    is Ok -> r1.value.len == 1u64 && r1.value[0u64] == HpackHeader("custom-key", "custom-header") &&
+      d1.dynTable.len() == 1u64 && d1.dynTable.size == 55u64
+    is Err -> false
+  }
+
+  // RFC 7541 C.2.2: Literal Header Field without Indexing (:path: /sample/path)
+  var d2 = hpackDecoder()
+  val r2 = d2.decode(b"\x04\x0c/sample/path")
+  val ok2 = when (r2) {
+    is Ok -> r2.value.len == 1u64 && r2.value[0u64] == HpackHeader(":path", "/sample/path") &&
+      d2.dynTable.len() == 0u64
+    is Err -> false
+  }
+
+  // RFC 7541 C.2.3: Literal Header Field Never Indexed (password: secret)
+  var d3 = hpackDecoder()
+  val r3 = d3.decode(b"\x10\x08password\x06secret")
+  val ok3 = when (r3) {
+    is Ok -> r3.value.len == 1u64 && r3.value[0u64] == HpackHeader("password", "secret") &&
+      d3.dynTable.len() == 0u64
+    is Err -> false
+  }
+
+  // RFC 7541 C.2.4: Indexed Header Field (:method: GET)
+  var d4 = hpackDecoder()
+  val r4 = d4.decode(b"\x82")
+  val ok4 = when (r4) {
+    is Ok -> r4.value.len == 1u64 && r4.value[0u64] == HpackHeader(":method", "GET")
+    is Err -> false
+  }
+
+  // RFC 7541 C.4.1 + C.4.2 stateful Huffman sequence
+  var dHuff = hpackDecoder()
+  val h1 = dHuff.decode(b"\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff")
+  val h2 = dHuff.decode(b"\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf")
+  val okH1 = when (h1) {
+    is Ok -> h1.value.len == 4u64 && h1.value[3u64] == HpackHeader(":authority", "www.example.com")
+    is Err -> false
+  }
+  val okH2 = when (h2) {
+    is Ok -> h2.value.len == 5u64 &&
+      h2.value[3u64] == HpackHeader(":authority", "www.example.com") &&
+      h2.value[4u64] == HpackHeader("cache-control", "no-cache")
+    is Err -> false
+  }
+
+  ok1 && ok2 && ok3 && ok4 && okH1 && okH2
+}
+
+law hpack_stateful_encoder_decoder_roundtrip(): {
+  var enc = hpackEncoder()
+  var dec = hpackDecoder()
+
+  var req1 = Buf<HpackHeader>()
+  req1.push(HpackHeader(":method", "POST"))
+  req1.push(HpackHeader(":scheme", "https"))
+  req1.push(HpackHeader(":path", "/example.v1.EchoService/Stream"))
+  req1.push(HpackHeader(":authority", "api.example.com:443"))
+  req1.push(HpackHeader("content-type", "application/grpc"))
+  req1.push(HpackHeader("te", "trailers"))
+  req1.push(HpackHeader("authorization", "Bearer secret-jwt"))
+  req1.push(HpackHeader("grpc-encoding", "gzip"))
+
+  val w1 = enc.encode(req1)
+  val d1 = dec.decode(w1)
+  val ok1 = when (d1) { is Ok -> d1.value == req1; is Err -> false }
+
+  // Second request reuses dynamic table entries and should be significantly smaller!
+  val w2 = enc.encode(req1)
+  val d2 = dec.decode(w2)
+  val ok2 = when (d2) { is Ok -> d2.value == req1 && w2.len < w1.len; is Err -> false }
+
+  // Dynamic Table Size Update (shrink to 128 bytes -> evicts older entries cleanly)
+  enc.setMaxTableSize(128u64)
+  val w3 = enc.encode(req1)
+  val d3 = dec.decode(w3)
+  val ok3 = when (d3) {
+    is Ok -> d3.value == req1 && dec.dynTable.maxSize == 128u64 && dec.dynTable.size <= 128u64
+    is Err -> false
+  }
+  ok1 && ok2 && ok3
+}
+
+// ---- v0.2.0: GrpcRouter & GrpcClientBuilder laws ------------------------------------------
+
+law grpc_router_matching_and_normalization(): {
+  val r = grpcRouter()
+    .unary("/demo.Greeter/SayHello", 1u32)
+    .serverStream("demo.Feed/Subscribe", 2u32)
+    .clientStream("/demo.Upload/Push", 3u32)
+    .bidiStream("/demo.Chat/Stream", 4u32)
+
+  val m1 = r.matchPath("/demo.Greeter/SayHello")
+  val m2 = r.matchPath("demo.Feed/Subscribe")
+  val m3 = r.matchServiceMethod("demo.Upload", "Push")
+  val m4 = r.matchPath("/demo.Chat/Stream")
+  val miss = r.matchPath("/demo.Feed/Unknown")
+
+  val ok1 = m1 != null && m1.routeId == 1u32 && m1.kind == GrpcRpcKind.Unary
+  val ok2 = m2 != null && m2.routeId == 2u32 && m2.kind == GrpcRpcKind.ServerStream
+  val ok3 = m3 != null && m3.routeId == 3u32 && m3.kind == GrpcRpcKind.ClientStream
+  val ok4 = m4 != null && m4.routeId == 4u32 && m4.kind == GrpcRpcKind.BidiStream
+  r.routeCount() == 4u64 && ok1 && ok2 && ok3 && ok4 && miss == null
+}
+
+// ---- v0.2.0: Proto3 Parser & Codegen (`clever-protoc`) laws -------------------------------
+
+law protoc_parse_and_codegen_full_proto3(): {
+  val sample = "syntax = \"proto3\";\npackage game.v1;\n// line comment\n/* block comment */\nenum Role { ROLE_UNKNOWN = 0; ROLE_HERO = 1; }\nmessage Item { string name = 1; uint32 qty = 2; }\nmessage Player {\n  message Meta { string tag = 1; }\n  string id = 1;\n  Role role = 2;\n  repeated Item items = 3;\n  optional int32 hp = 4;\n  map<string, int32> stats = 5;\n  oneof action {\n    string chat = 6;\n    Item drop = 7;\n  }\n  Meta meta = 8;\n}\nservice GameSvc {\n  rpc GetPlayer(Player) returns (Player);\n  rpc Watch(Player) returns (stream Item);\n  rpc Upload(stream Item) returns (Player);\n  rpc Play(stream Player) returns (stream Item);\n}\n"
+
+  val parsed = parseProtoFile(sample)
+  val astOk = when (parsed) {
+    is Ok -> {
+      val pf = parsed.value.share()
+      pf.syntax == "proto3" &&
+        pf.pkg == "game.v1" &&
+        pf.enums.len == 1u64 &&
+        pf.messages.len == 3u64 &&
+        pf.services.len == 1u64 &&
+        pf.services[0u64].methods.len == 4u64 &&
+        !pf.services[0u64].methods[0u64].clientStreaming && !pf.services[0u64].methods[0u64].serverStreaming &&
+        !pf.services[0u64].methods[1u64].clientStreaming && pf.services[0u64].methods[1u64].serverStreaming &&
+        pf.services[0u64].methods[2u64].clientStreaming && !pf.services[0u64].methods[2u64].serverStreaming &&
+        pf.services[0u64].methods[3u64].clientStreaming && pf.services[0u64].methods[3u64].serverStreaming
+    }
+    is Err -> false
+  }
+
+  val gen = generateCleverProto(sample)
+  val genOk = when (gen) {
+    is Ok -> gen.value.utf8.len > 1000u64
+    is Err -> false
+  }
+  astOk && genOk
+}

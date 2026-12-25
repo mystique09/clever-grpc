@@ -1,0 +1,311 @@
+package clever_grpc
+
+import std.strings.{fromUtf8Lossy, stringBuilder}
+
+// Ergonomic Fluent Client Builder, Service Route Table (`GrpcRouter`), and Server Builder
+// supporting both native HTTP/2 (`H2Conn` / `H2Server`) and gRPC-Web (`GrpcWebClient` / `GrpcWebServer`).
+
+// ---- GrpcClientBuilder --------------------------------------------------------------------
+// Usage:
+//   var h2 = grpcClient("http://127.0.0.1:50051")
+//     .header("authorization", "Bearer tok")
+//     .gzip(true)
+//     .timeoutMs(5000u64)
+//     .connectHttp2(net, rng)?
+
+data GrpcClientBuilder(
+  val url: String,
+  val defaultHeaders: GrpcMetadata,
+  val useGzip: Bool,
+  val timeoutMs: U64,
+  val caAnchors: Buf<Bytes>,
+  val nowSecs: U64
+)
+
+private fun cloneBytesBuf(src: &Buf<Bytes>): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  for (i in 0u64 until src.len) {
+    out.push(src[i].share())
+  }
+  out
+}
+
+fun grpcClient(url: &String): GrpcClientBuilder =
+  GrpcClientBuilder(url.share(), emptyMetadata(), false, 15000u64, Buf<Bytes>(), 0u64)
+
+fun GrpcClientBuilder.header(&this, key: &String, value: &String): GrpcClientBuilder {
+  var hdrs = this.defaultHeaders.clone()
+  hdrs.insert(key, value)
+  GrpcClientBuilder(
+    this.url.share(),
+    hdrs,
+    this.useGzip,
+    this.timeoutMs,
+    cloneBytesBuf(this.caAnchors),
+    this.nowSecs
+  )
+}
+
+fun GrpcClientBuilder.binHeader(&this, key: &String, payload: &Bytes): GrpcClientBuilder {
+  var hdrs = this.defaultHeaders.clone()
+  hdrs.insertBin(key, payload)
+  GrpcClientBuilder(
+    this.url.share(),
+    hdrs,
+    this.useGzip,
+    this.timeoutMs,
+    cloneBytesBuf(this.caAnchors),
+    this.nowSecs
+  )
+}
+
+fun GrpcClientBuilder.gzip(&this, enabled: Bool): GrpcClientBuilder =
+  GrpcClientBuilder(
+    this.url.share(),
+    this.defaultHeaders.clone(),
+    enabled,
+    this.timeoutMs,
+    cloneBytesBuf(this.caAnchors),
+    this.nowSecs
+  )
+
+fun GrpcClientBuilder.timeoutMs(&this, ms: U64): GrpcClientBuilder =
+  GrpcClientBuilder(
+    this.url.share(),
+    this.defaultHeaders.clone(),
+    this.useGzip,
+    ms,
+    cloneBytesBuf(this.caAnchors),
+    this.nowSecs
+  )
+
+fun GrpcClientBuilder.tlsAnchor(&this, derAnchor: &Bytes, nowSecs: U64): GrpcClientBuilder {
+  var anchors = cloneBytesBuf(this.caAnchors)
+  anchors.push(protoCopyRange(derAnchor, 0u64, derAnchor.len))
+  GrpcClientBuilder(
+    this.url.share(),
+    this.defaultHeaders.clone(),
+    this.useGzip,
+    this.timeoutMs,
+    anchors,
+    nowSecs
+  )
+}
+
+fun GrpcClientBuilder.connectHttp2(&this, net: &mut Net, rng: &mut Rng): Result<H2Conn, GrpcStatus> =
+  h2ClientConnectConfigured(
+    net,
+    rng,
+    this.url,
+    this.caAnchors,
+    this.nowSecs,
+    this.timeoutMs,
+    this.useGzip,
+    this.defaultHeaders
+  )
+
+fun GrpcClientBuilder.connectWeb(&this, net: &mut Net, rng: &mut Rng): Result<GrpcWebClient, GrpcStatus> =
+  grpcWebConnectConfigured(
+    net,
+    rng,
+    this.url,
+    this.caAnchors,
+    this.nowSecs,
+    this.timeoutMs,
+    this.useGzip,
+    this.defaultHeaders
+  )
+
+// ---- GrpcRouter & GrpcServerBuilder -------------------------------------------------------
+
+@derive(Eq)
+enum GrpcRpcKind {
+  Unary,
+  ServerStream,
+  ClientStream,
+  BidiStream
+}
+
+@derive(Eq)
+data GrpcRoute(
+  val fullPath: String,
+  val service: String,
+  val method: String,
+  val routeId: U32,
+  val kind: GrpcRpcKind,
+  val gzipResponse: Bool
+)
+
+fun GrpcRoute.clone(&this): GrpcRoute =
+  GrpcRoute(
+    this.fullPath.share(),
+    this.service.share(),
+    this.method.share(),
+    this.routeId,
+    this.kind,
+    this.gzipResponse
+  )
+
+@derive(Eq)
+data GrpcRouter(
+  val routes: Buf<GrpcRoute>,
+  val defaultGzip: Bool,
+  val corsEnabled: Bool
+)
+
+private fun cloneRoutes(src: &Buf<GrpcRoute>): Buf<GrpcRoute> {
+  var out = Buf<GrpcRoute>()
+  for (i in 0u64 until src.len) {
+    out.push(src[i].clone())
+  }
+  out
+}
+
+private data RouterPathParts(val fullPath: String, val service: String, val method: String)
+
+private fun normalizeRoutePath(rawPath: &String): RouterPathParts {
+  val b = rawPath.utf8
+  var start = 0u64
+  while (start < b.len && b[start] == 47u8) decreases (b.len - start) {
+    start = start + 1u64
+  }
+  var end = b.len
+  for (i in start until b.len) {
+    if (b[i] == 63u8) { end = i; break }
+  }
+  var lastSlash = end
+  for (i in start until end) {
+    if (b[i] == 47u8) { lastSlash = i }
+  }
+  val service = if (lastSlash < end) {
+    fromUtf8Lossy(protoCopyRange(b, start, lastSlash))
+  } else {
+    ""
+  }
+  val method = if (lastSlash < end) {
+    fromUtf8Lossy(protoCopyRange(b, lastSlash + 1u64, end))
+  } else {
+    fromUtf8Lossy(protoCopyRange(b, start, end))
+  }
+  var sb = stringBuilder()
+  sb.add("/")
+  if (service.utf8.len > 0u64) {
+    sb.add(service)
+    sb.add("/")
+  }
+  sb.add(method)
+  RouterPathParts(sb.build(), service, method)
+}
+
+fun grpcRouter(): GrpcRouter = GrpcRouter(Buf<GrpcRoute>(), false, true)
+
+fun GrpcRouter.clone(&this): GrpcRouter =
+  GrpcRouter(cloneRoutes(this.routes), this.defaultGzip, this.corsEnabled)
+
+private fun addRouteWithKind(r: &GrpcRouter, path: &String, routeId: U32, kind: GrpcRpcKind, gzipResp: Bool): GrpcRouter {
+  val parts = normalizeRoutePath(path)
+  var list = cloneRoutes(r.routes)
+  list.push(GrpcRoute(parts.fullPath.share(), parts.service.share(), parts.method.share(), routeId, kind, gzipResp))
+  GrpcRouter(list, r.defaultGzip, r.corsEnabled)
+}
+
+fun GrpcRouter.unary(&this, path: &String, routeId: U32): GrpcRouter =
+  addRouteWithKind(this, path, routeId, GrpcRpcKind.Unary, this.defaultGzip)
+
+fun GrpcRouter.unaryGzip(&this, path: &String, routeId: U32): GrpcRouter =
+  addRouteWithKind(this, path, routeId, GrpcRpcKind.Unary, true)
+
+fun GrpcRouter.serverStream(&this, path: &String, routeId: U32): GrpcRouter =
+  addRouteWithKind(this, path, routeId, GrpcRpcKind.ServerStream, this.defaultGzip)
+
+fun GrpcRouter.clientStream(&this, path: &String, routeId: U32): GrpcRouter =
+  addRouteWithKind(this, path, routeId, GrpcRpcKind.ClientStream, this.defaultGzip)
+
+fun GrpcRouter.bidiStream(&this, path: &String, routeId: U32): GrpcRouter =
+  addRouteWithKind(this, path, routeId, GrpcRpcKind.BidiStream, this.defaultGzip)
+
+fun GrpcRouter.gzip(&this, enabled: Bool): GrpcRouter =
+  GrpcRouter(cloneRoutes(this.routes), enabled, this.corsEnabled)
+
+fun GrpcRouter.cors(&this, enabled: Bool): GrpcRouter =
+  GrpcRouter(cloneRoutes(this.routes), this.defaultGzip, enabled)
+
+fun GrpcRouter.routeCount(&this): U64 = this.routes.len
+
+// Match an incoming full path (e.g. "/pkg.Svc/Method" or "pkg.Svc/Method") against registered routes.
+fun GrpcRouter.matchPath(&this, path: &String): GrpcRoute? {
+  val norm = normalizeRoutePath(path)
+  for (i in 0u64 until this.routes.len) {
+    if (this.routes[i].fullPath == norm.fullPath) {
+      return this.routes[i].clone()
+    }
+  }
+  null
+}
+
+fun GrpcRouter.matchServiceMethod(&this, service: &String, method: &String): GrpcRoute? {
+  for (i in 0u64 until this.routes.len) {
+    if (this.routes[i].service == service && this.routes[i].method == method) {
+      return this.routes[i].clone()
+    }
+  }
+  null
+}
+
+// Reply with GRPC_UNIMPLEMENTED on HTTP/2 when a route is not found in `GrpcRouter`.
+fun h2SendUnimplemented(conn: &mut H2Conn, net: &mut Net, streamId: U32, path: &String): Result<Bool, String> {
+  conn.serverSendHeaders(net, streamId, emptyMetadata(), false)?
+  conn.serverSendTrailers(net, streamId, GrpcStatus(GRPC_UNIMPLEMENTED, "unimplemented RPC: $path"), emptyMetadata())
+}
+
+// Reply with GRPC_UNIMPLEMENTED on gRPC-Web when a route is not found in `GrpcRouter`.
+fun grpcWebSendUnimplemented(net: &mut Net, req: &GrpcWebRequest): Result<Bool, String> {
+  val p = req.path.share()
+  grpcWebSendError(net, req, GrpcStatus(GRPC_UNIMPLEMENTED, "unimplemented RPC: $p"), emptyMetadata())
+}
+
+// ---- GrpcServerBuilder --------------------------------------------------------------------
+
+data GrpcServerBuilder(
+  val host: String,
+  val port: U64,
+  val timeoutMs: U64,
+  val router: GrpcRouter
+)
+
+fun grpcServerBuilder(): GrpcServerBuilder =
+  GrpcServerBuilder("127.0.0.1", 0u64, 15000u64, grpcRouter())
+
+fun GrpcServerBuilder.host(&this, h: &String): GrpcServerBuilder =
+  GrpcServerBuilder(h.share(), this.port, this.timeoutMs, this.router.clone())
+
+fun GrpcServerBuilder.port(&this, p: U64): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), p, this.timeoutMs, this.router.clone())
+
+fun GrpcServerBuilder.timeoutMs(&this, ms: U64): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, ms, this.router.clone())
+
+fun GrpcServerBuilder.router(&this, r: &GrpcRouter): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, this.timeoutMs, r.clone())
+
+fun GrpcServerBuilder.unary(&this, path: &String, routeId: U32): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, this.timeoutMs, this.router.unary(path, routeId))
+
+fun GrpcServerBuilder.serverStream(&this, path: &String, routeId: U32): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, this.timeoutMs, this.router.serverStream(path, routeId))
+
+fun GrpcServerBuilder.clientStream(&this, path: &String, routeId: U32): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, this.timeoutMs, this.router.clientStream(path, routeId))
+
+fun GrpcServerBuilder.bidiStream(&this, path: &String, routeId: U32): GrpcServerBuilder =
+  GrpcServerBuilder(this.host.share(), this.port, this.timeoutMs, this.router.bidiStream(path, routeId))
+
+fun GrpcServerBuilder.listenHttp2(&this, net: &mut Net): Result<H2Server, String> {
+  val s = h2ServerListen(net, this.host, this.port)?
+  Ok(H2Server(s.listener, s.port, this.timeoutMs))
+}
+
+fun GrpcServerBuilder.listenWeb(&this, net: &mut Net): Result<GrpcWebServer, String> {
+  val s = grpcWebListen(net, this.host, this.port)?
+  Ok(GrpcWebServer(s.listener, s.port, this.timeoutMs))
+}

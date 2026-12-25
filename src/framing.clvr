@@ -230,11 +230,35 @@ data GrpcWebDecodedBody(
   val trailers: GrpcMetadata
 )
 
-// Decode a full binary gRPC-Web body consisting of 0+ message frames and an optional 0x80 trailer frame.
-fun decodeGrpcWebBody(body: &Bytes): Result<GrpcWebDecodedBody, String> {
+@derive(Eq)
+data GrpcWebDecodedStream(
+  val messages: Buf<Bytes>,
+  val hasTrailers: Bool,
+  val status: GrpcStatus,
+  val trailers: GrpcMetadata
+)
+
+// Encode a multi-frame gRPC-Web server-streaming body (N message frames + 0x80 trailer frame).
+fun encodeGrpcWebStreamBody(
+  messages: &Buf<Bytes>,
+  status: &GrpcStatus,
+  trailers: &GrpcMetadata,
+  useGzip: Bool
+): Bytes {
+  var out = Bytes()
+  for (i in 0u64 until messages.len) {
+    val f = encodeGrpcFrameCompressed(messages[i], useGzip)
+    out.append(f)
+  }
+  out.append(encodeGrpcWebTrailers(status, trailers))
+  out
+}
+
+// Decode a binary gRPC-Web body consisting of 0..N message frames (with optional gzip decompression
+// guided by `encoding`) and an optional 0x80 trailer frame.
+fun decodeGrpcWebStreamBody(body: &Bytes, encoding: &String): Result<GrpcWebDecodedStream, String> {
   var pos = 0u64
-  var msgPayload = Bytes()
-  var hasMsg = false
+  var msgs = Buf<Bytes>()
   var hasTrailers = false
   var status = grpcOk()
   var trailers = emptyMetadata()
@@ -253,16 +277,21 @@ fun decodeGrpcWebBody(body: &Bytes): Result<GrpcWebDecodedBody, String> {
           trailers = tr.metadata.clone()
           hasTrailers = true
         } else {
-          if (f.compressed) {
-            return Err("compressed gRPC-Web messages are not enabled without a compressor")
-          }
-          msgPayload = f.payload.share()
-          hasMsg = true
+          val plain = decodeGrpcFrameDecompressed(f, encoding)?
+          msgs.push(plain)
         }
       }
     }
   }
-  Ok(GrpcWebDecodedBody(msgPayload, hasMsg, hasTrailers, status, trailers))
+  Ok(GrpcWebDecodedStream(msgs, hasTrailers, status, trailers))
+}
+
+// Decode a full binary gRPC-Web body consisting of 0+ message frames and an optional 0x80 trailer frame.
+fun decodeGrpcWebBody(body: &Bytes): Result<GrpcWebDecodedBody, String> {
+  val parsed = decodeGrpcWebStreamBody(body, "")?
+  val hasMsg = parsed.messages.len > 0u64
+  val msgPayload = if (hasMsg) { parsed.messages[parsed.messages.len - 1u64].share() } else { Bytes() }
+  Ok(GrpcWebDecodedBody(msgPayload, hasMsg, parsed.hasTrailers, parsed.status.clone(), parsed.trailers.clone()))
 }
 
 // ---- gRPC-Web Text (application/grpc-web-text) Base64 codec -------------------------------

@@ -1,0 +1,74 @@
+import clever_grpc.*
+import std.strings.fromUtf8Lossy
+
+// Pure-CleverLang `.proto` -> `.clvr` code generator CLI (`clever-protoc`).
+// Usage:
+//   Pipe a `.proto` file on stdin (or pass `--root DIR` and a relative input file):
+//     Get-Content schema.proto -Raw | clever run tools/clever_protoc.clvr main > generated.clvr
+//     clever run tools/clever_protoc.clvr main --root path/to/proto -- schema.proto
+
+private fun readAllStdin(inp: &mut In): Bytes {
+  var all = Bytes()
+  var chunk = Bytes.zeros(8192u64)
+  for (step in 0u64 until 131072u64) {
+    val n = inp.readSome(chunk)
+    if (n == 0u64 || n == fsFail) { break }
+    all.append(chunk.sub(0u64, n))
+  }
+  all
+}
+
+private fun readAllFile(fs: &mut Fs, path: &Bytes): Result<Bytes, String> {
+  val h = fs.open(path, 0u64)
+  if (h == 0u64) {
+    return Err("failed to open .proto file: ${fromUtf8Lossy(path)}")
+  }
+  var all = Bytes()
+  var chunk = Bytes.zeros(8192u64)
+  for (step in 0u64 until 131072u64) {
+    val n = fs.read(h, chunk)
+    if (n == 0u64 || n == fsFail) { break }
+    all.append(chunk.sub(0u64, n))
+  }
+  fs.close(h)
+  Ok(all)
+}
+
+fun main(io: Io): U8 {
+  var inp = io.inp
+  var out = io.out
+  var fs = io.fs
+  val args = io.args
+
+  val rawBytes = if (args.len() >= 1u64) {
+    val arg0 = args.bytes(0u64)
+    val res = readAllFile(fs, arg0)
+    when (res) {
+      is Ok -> res.value.share()
+      is Err -> {
+        out.write(b"clever-protoc error: ")
+        out.write(res.error.utf8)
+        out.write(b"\n")
+        return 1u8
+      }
+    }
+  } else {
+    readAllStdin(inp)
+  }
+
+  val src = fromUtf8Lossy(rawBytes)
+  val pkgOverride = if (args.len() >= 2u64) { fromUtf8Lossy(args.bytes(1u64)) } else { "" }
+  val gen = generateCleverProtoForPackage(src, pkgOverride)
+  when (gen) {
+    is Ok -> {
+      out.write(gen.value.utf8)
+      0u8
+    }
+    is Err -> {
+      out.write(b"clever-protoc error: ")
+      out.write(gen.error.utf8)
+      out.write(b"\n")
+      1u8
+    }
+  }
+}

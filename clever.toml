@@ -3,3 +3,4 @@ name = "clever_grpc"
 
 [deps]
 tls13 = { hash = "sha256:d4199ecc143e73e9b26e606de8675ee2ed4f4250e2dca608fa52fd9a869b146e", caps = [] }
+gzip = { hash = "sha256:5d4e400360857df1d0e41e4d6b98c0dfc7de0e4744b027eb44348c215e3ff375", caps = [] }

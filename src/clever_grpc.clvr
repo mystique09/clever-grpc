@@ -1,10 +1,15 @@
 package clever_grpc
 
-// Pure CleverLang Protocol Buffers v3 + gRPC / gRPC-Web library (0 unsafe, 0 extern).
+// Pure CleverLang Protocol Buffers v3 + gRPC (HTTP/2 & gRPC-Web) toolkit (0 unsafe, 0 extern).
 // All modules in `src/` belong to the root `clever_grpc` package:
 // - proto.clvr:     Protobuf v3 binary wire codec (varint, zigzag, fixed, float/double, ProtoWriter, ProtoReader)
 // - status.clvr:    gRPC status codes (0..16), percent-encoding for grpc-message, GrpcMetadata (ASCII & -bin)
-// - framing.clvr:   gRPC 5-byte frames, gRPC-Web 0x80 trailers, gRPC-Web base64 text codec, HTTP/2 binary frames
+// - compress.clvr:  RFC 1952 gzip encoder (LZ77 fixed-Huffman + stored fallback) & decoder (via `gzip` pkg)
+// - framing.clvr:   gRPC 5-byte frames, gRPC-Web 0x80 trailers & multi-frame streams, base64 text, HTTP/2 frames
+// - hpack.clvr:     Full RFC 7541 HPACK (61-entry static table, dynamic FIFO table, prefix int, Huffman codec)
 // - transport.clvr: GrpcUrl parser & GrpcStream over Net (plain TCP + TLS 1.3 via tls13)
-// - client.clvr:    GrpcWebClient (binary & text unary calls) and GrpcWebServer (tonic-web / CORS compatible)
-// - laws.clvr:      Property-based & deterministic specification laws
+// - h2.clvr:        HTTP/2 connection (H2Conn / H2Server), multiplexed streams, unary + server/client/bidi streaming
+// - client.clvr:    GrpcWebClient (binary, text, gzip, server-stream) and GrpcWebServer (tonic-web / CORS)
+// - router.clvr:    Fluent GrpcClientBuilder (`grpcClient`), GrpcRouter, and GrpcServerBuilder
+// - protoc.clvr:    Pure-CleverLang proto3 parser & CleverLang code generator (`clever-protoc`)
+// - laws.clvr:      Property-based & deterministic specification laws (RFC 1952, RFC 7541, RFC 9113, proto3)

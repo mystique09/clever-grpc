@@ -1,0 +1,643 @@
+package clever_grpc
+
+import std.strings.fromUtf8Lossy
+
+// Full HTTP/2 HPACK Header Compression (RFC 7541):
+// - 61-entry RFC 7541 Appendix A static table
+// - Dynamic FIFO table with RFC 7541 §4.1 sizing (name + value + 32) & Dynamic Table Size Update
+// - RFC 7541 §5.1 integer prefix codec
+// - RFC 7541 §5.2 & Appendix B Huffman encoder & canonical decoder (strict EOS/padding checks)
+// - Stateful HpackEncoder (indexed, incremental indexing, literal, optional Huffman) & HpackDecoder
+
+const HPACK_DEFAULT_TABLE_SIZE: U64 = 4096u64
+const HPACK_STATIC_COUNT: U64 = 61u64
+
+@derive(Eq)
+data HpackHeader(val name: String, val value: String)
+
+fun HpackHeader.clone(&this): HpackHeader =
+  HpackHeader(this.name.share(), this.value.share())
+
+fun HpackHeader.entrySize(&this): U64 =
+  this.name.utf8.len + this.value.utf8.len + 32u64
+
+// ---- RFC 7541 Appendix A: Static Table (1-indexed: 1..=61) --------------------------------
+
+fun hpackStaticEntry(index: U64): HpackHeader? {
+  if (index == 1u64) { return HpackHeader(":authority", "") }
+  if (index == 2u64) { return HpackHeader(":method", "GET") }
+  if (index == 3u64) { return HpackHeader(":method", "POST") }
+  if (index == 4u64) { return HpackHeader(":path", "/") }
+  if (index == 5u64) { return HpackHeader(":path", "/index.html") }
+  if (index == 6u64) { return HpackHeader(":scheme", "http") }
+  if (index == 7u64) { return HpackHeader(":scheme", "https") }
+  if (index == 8u64) { return HpackHeader(":status", "200") }
+  if (index == 9u64) { return HpackHeader(":status", "204") }
+  if (index == 10u64) { return HpackHeader(":status", "206") }
+  if (index == 11u64) { return HpackHeader(":status", "304") }
+  if (index == 12u64) { return HpackHeader(":status", "400") }
+  if (index == 13u64) { return HpackHeader(":status", "404") }
+  if (index == 14u64) { return HpackHeader(":status", "500") }
+  if (index == 15u64) { return HpackHeader("accept-charset", "") }
+  if (index == 16u64) { return HpackHeader("accept-encoding", "gzip, deflate") }
+  if (index == 17u64) { return HpackHeader("accept-language", "") }
+  if (index == 18u64) { return HpackHeader("accept-ranges", "") }
+  if (index == 19u64) { return HpackHeader("accept", "") }
+  if (index == 20u64) { return HpackHeader("access-control-allow-origin", "") }
+  if (index == 21u64) { return HpackHeader("age", "") }
+  if (index == 22u64) { return HpackHeader("allow", "") }
+  if (index == 23u64) { return HpackHeader("authorization", "") }
+  if (index == 24u64) { return HpackHeader("cache-control", "") }
+  if (index == 25u64) { return HpackHeader("content-disposition", "") }
+  if (index == 26u64) { return HpackHeader("content-encoding", "") }
+  if (index == 27u64) { return HpackHeader("content-language", "") }
+  if (index == 28u64) { return HpackHeader("content-length", "") }
+  if (index == 29u64) { return HpackHeader("content-location", "") }
+  if (index == 30u64) { return HpackHeader("content-range", "") }
+  if (index == 31u64) { return HpackHeader("content-type", "") }
+  if (index == 32u64) { return HpackHeader("cookie", "") }
+  if (index == 33u64) { return HpackHeader("date", "") }
+  if (index == 34u64) { return HpackHeader("etag", "") }
+  if (index == 35u64) { return HpackHeader("expect", "") }
+  if (index == 36u64) { return HpackHeader("expires", "") }
+  if (index == 37u64) { return HpackHeader("from", "") }
+  if (index == 38u64) { return HpackHeader("host", "") }
+  if (index == 39u64) { return HpackHeader("if-match", "") }
+  if (index == 40u64) { return HpackHeader("if-modified-since", "") }
+  if (index == 41u64) { return HpackHeader("if-none-match", "") }
+  if (index == 42u64) { return HpackHeader("if-range", "") }
+  if (index == 43u64) { return HpackHeader("if-unmodified-since", "") }
+  if (index == 44u64) { return HpackHeader("last-modified", "") }
+  if (index == 45u64) { return HpackHeader("link", "") }
+  if (index == 46u64) { return HpackHeader("location", "") }
+  if (index == 47u64) { return HpackHeader("max-forwards", "") }
+  if (index == 48u64) { return HpackHeader("proxy-authenticate", "") }
+  if (index == 49u64) { return HpackHeader("proxy-authorization", "") }
+  if (index == 50u64) { return HpackHeader("range", "") }
+  if (index == 51u64) { return HpackHeader("referer", "") }
+  if (index == 52u64) { return HpackHeader("refresh", "") }
+  if (index == 53u64) { return HpackHeader("retry-after", "") }
+  if (index == 54u64) { return HpackHeader("server", "") }
+  if (index == 55u64) { return HpackHeader("set-cookie", "") }
+  if (index == 56u64) { return HpackHeader("strict-transport-security", "") }
+  if (index == 57u64) { return HpackHeader("transfer-encoding", "") }
+  if (index == 58u64) { return HpackHeader("user-agent", "") }
+  if (index == 59u64) { return HpackHeader("vary", "") }
+  if (index == 60u64) { return HpackHeader("via", "") }
+  if (index == 61u64) { return HpackHeader("www-authenticate", "") }
+  null
+}
+
+// ---- RFC 7541 Appendix B: Huffman Tables --------------------------------------------------
+
+private const HPACK_HUFF_CODES: Array<U32, 256> = [
+  0x1ff8u32, 0x7fffd8u32, 0xfffffe2u32, 0xfffffe3u32, 0xfffffe4u32, 0xfffffe5u32, 0xfffffe6u32, 0xfffffe7u32,
+  0xfffffe8u32, 0xffffeau32, 0x3ffffffcu32, 0xfffffe9u32, 0xfffffeau32, 0x3ffffffdu32, 0xfffffebu32, 0xfffffecu32,
+  0xfffffedu32, 0xfffffeeu32, 0xfffffefu32, 0xffffff0u32, 0xffffff1u32, 0xffffff2u32, 0x3ffffffeu32, 0xffffff3u32,
+  0xffffff4u32, 0xffffff5u32, 0xffffff6u32, 0xffffff7u32, 0xffffff8u32, 0xffffff9u32, 0xffffffau32, 0xffffffbu32,
+  0x14u32, 0x3f8u32, 0x3f9u32, 0xffau32, 0x1ff9u32, 0x15u32, 0xf8u32, 0x7fau32,
+  0x3fau32, 0x3fbu32, 0xf9u32, 0x7fbu32, 0xfau32, 0x16u32, 0x17u32, 0x18u32,
+  0x0u32, 0x1u32, 0x2u32, 0x19u32, 0x1au32, 0x1bu32, 0x1cu32, 0x1du32,
+  0x1eu32, 0x1fu32, 0x5cu32, 0xfbu32, 0x7ffcu32, 0x20u32, 0xffbu32, 0x3fcu32,
+  0x1ffau32, 0x21u32, 0x5du32, 0x5eu32, 0x5fu32, 0x60u32, 0x61u32, 0x62u32,
+  0x63u32, 0x64u32, 0x65u32, 0x66u32, 0x67u32, 0x68u32, 0x69u32, 0x6au32,
+  0x6bu32, 0x6cu32, 0x6du32, 0x6eu32, 0x6fu32, 0x70u32, 0x71u32, 0x72u32,
+  0xfcu32, 0x73u32, 0xfdu32, 0x1ffbu32, 0x7fff0u32, 0x1ffcu32, 0x3ffcu32, 0x22u32,
+  0x7ffdu32, 0x3u32, 0x23u32, 0x4u32, 0x24u32, 0x5u32, 0x25u32, 0x26u32,
+  0x27u32, 0x6u32, 0x74u32, 0x75u32, 0x28u32, 0x29u32, 0x2au32, 0x7u32,
+  0x2bu32, 0x76u32, 0x2cu32, 0x8u32, 0x9u32, 0x2du32, 0x77u32, 0x78u32,
+  0x79u32, 0x7au32, 0x7bu32, 0x7ffeu32, 0x7fcu32, 0x3ffdu32, 0x1ffdu32, 0xffffffcu32,
+  0xfffe6u32, 0x3fffd2u32, 0xfffe7u32, 0xfffe8u32, 0x3fffd3u32, 0x3fffd4u32, 0x3fffd5u32, 0x7fffd9u32,
+  0x3fffd6u32, 0x7fffdau32, 0x7fffdbu32, 0x7fffdcu32, 0x7fffddu32, 0x7fffdeu32, 0xffffebu32, 0x7fffdfu32,
+  0xffffecu32, 0xffffedu32, 0x3fffd7u32, 0x7fffe0u32, 0xffffeeu32, 0x7fffe1u32, 0x7fffe2u32, 0x7fffe3u32,
+  0x7fffe4u32, 0x1fffdcu32, 0x3fffd8u32, 0x7fffe5u32, 0x3fffd9u32, 0x7fffe6u32, 0x7fffe7u32, 0xffffefu32,
+  0x3fffdau32, 0x1fffddu32, 0xfffe9u32, 0x3fffdbu32, 0x3fffdcu32, 0x7fffe8u32, 0x7fffe9u32, 0x1fffdeu32,
+  0x7fffeau32, 0x3fffddu32, 0x3fffdeu32, 0xfffff0u32, 0x1fffdfu32, 0x3fffdfu32, 0x7fffebu32, 0x7fffecu32,
+  0x1fffe0u32, 0x1fffe1u32, 0x3fffe0u32, 0x1fffe2u32, 0x7fffedu32, 0x3fffe1u32, 0x7fffeeu32, 0x7fffefu32,
+  0xfffeau32, 0x3fffe2u32, 0x3fffe3u32, 0x3fffe4u32, 0x7ffff0u32, 0x3fffe5u32, 0x3fffe6u32, 0x7ffff1u32,
+  0x3ffffe0u32, 0x3ffffe1u32, 0xfffebu32, 0x7fff1u32, 0x3fffe7u32, 0x7ffff2u32, 0x3fffe8u32, 0x1ffffecu32,
+  0x3ffffe2u32, 0x3ffffe3u32, 0x3ffffe4u32, 0x7ffffdeu32, 0x7ffffdfu32, 0x3ffffe5u32, 0xfffff1u32, 0x1ffffedu32,
+  0x7fff2u32, 0x1fffe3u32, 0x3ffffe6u32, 0x7ffffe0u32, 0x7ffffe1u32, 0x3ffffe7u32, 0x7ffffe2u32, 0xfffff2u32,
+  0x1fffe4u32, 0x1fffe5u32, 0x3ffffe8u32, 0x3ffffe9u32, 0xffffffdu32, 0x7ffffe3u32, 0x7ffffe4u32, 0x7ffffe5u32,
+  0xfffecu32, 0xfffff3u32, 0xfffedu32, 0x1fffe6u32, 0x3fffe9u32, 0x1fffe7u32, 0x1fffe8u32, 0x7ffff3u32,
+  0x3fffeau32, 0x3fffebu32, 0x1ffffeeu32, 0x1ffffefu32, 0xfffff4u32, 0xfffff5u32, 0x3ffffeau32, 0x7ffff4u32,
+  0x3ffffebu32, 0x7ffffe6u32, 0x3ffffecu32, 0x3ffffedu32, 0x7ffffe7u32, 0x7ffffe8u32, 0x7ffffe9u32, 0x7ffffeau32,
+  0x7ffffebu32, 0xffffffeu32, 0x7ffffecu32, 0x7ffffedu32, 0x7ffffeeu32, 0x7ffffefu32, 0x7fffff0u32, 0x3ffffeeu32
+]
+
+private const HPACK_HUFF_LENS: Array<U8, 256> = [
+  13u8, 23u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 24u8, 30u8, 28u8, 28u8, 30u8, 28u8, 28u8,
+  28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 30u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+  6u8, 10u8, 10u8, 12u8, 13u8, 6u8, 8u8, 11u8, 10u8, 10u8, 8u8, 11u8, 8u8, 6u8, 6u8, 6u8,
+  5u8, 5u8, 5u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 7u8, 8u8, 15u8, 6u8, 12u8, 10u8,
+  13u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+  7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 7u8, 8u8, 13u8, 19u8, 13u8, 14u8, 6u8,
+  15u8, 5u8, 6u8, 5u8, 6u8, 5u8, 6u8, 6u8, 6u8, 5u8, 7u8, 7u8, 6u8, 6u8, 6u8, 5u8,
+  6u8, 7u8, 6u8, 5u8, 5u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 15u8, 11u8, 14u8, 13u8, 28u8,
+  20u8, 22u8, 20u8, 20u8, 22u8, 22u8, 22u8, 23u8, 22u8, 23u8, 23u8, 23u8, 23u8, 23u8, 24u8, 23u8,
+  24u8, 24u8, 22u8, 23u8, 24u8, 23u8, 23u8, 23u8, 23u8, 21u8, 22u8, 23u8, 22u8, 23u8, 23u8, 24u8,
+  22u8, 21u8, 20u8, 22u8, 22u8, 23u8, 23u8, 21u8, 23u8, 22u8, 22u8, 24u8, 21u8, 22u8, 23u8, 23u8,
+  21u8, 21u8, 22u8, 21u8, 23u8, 22u8, 23u8, 23u8, 20u8, 22u8, 22u8, 22u8, 23u8, 22u8, 22u8, 23u8,
+  26u8, 26u8, 20u8, 19u8, 22u8, 23u8, 22u8, 25u8, 26u8, 26u8, 26u8, 27u8, 27u8, 26u8, 24u8, 25u8,
+  19u8, 21u8, 26u8, 27u8, 27u8, 26u8, 27u8, 24u8, 21u8, 21u8, 26u8, 26u8, 28u8, 27u8, 27u8, 27u8,
+  20u8, 24u8, 20u8, 21u8, 22u8, 21u8, 21u8, 23u8, 22u8, 22u8, 25u8, 25u8, 24u8, 24u8, 26u8, 23u8,
+  26u8, 27u8, 26u8, 26u8, 27u8, 27u8, 27u8, 27u8, 27u8, 28u8, 27u8, 27u8, 27u8, 27u8, 27u8, 26u8
+]
+
+private const HPACK_HUFF_MIN: Array<U32, 31> = [
+  0x0u32, 0x0u32, 0x0u32, 0x0u32, 0x0u32, 0x0u32, 0x14u32, 0x5cu32,
+  0xf8u32, 0x0u32, 0x3f8u32, 0x7fau32, 0xffau32, 0x1ff8u32, 0x3ffcu32, 0x7ffcu32,
+  0x0u32, 0x0u32, 0x0u32, 0x7fff0u32, 0xfffe6u32, 0x1fffdcu32, 0x3fffd2u32, 0x7fffd8u32,
+  0xffffeau32, 0x1ffffecu32, 0x3ffffe0u32, 0x7ffffdeu32, 0xfffffe2u32, 0x0u32, 0x3ffffffcu32
+]
+
+private const HPACK_HUFF_MAX: Array<U32, 31> = [
+  0x0u32, 0x0u32, 0x0u32, 0x0u32, 0x0u32, 0x9u32, 0x2du32, 0x7bu32,
+  0xfdu32, 0x0u32, 0x3fcu32, 0x7fcu32, 0xffbu32, 0x1ffdu32, 0x3ffdu32, 0x7ffeu32,
+  0x0u32, 0x0u32, 0x0u32, 0x7fff2u32, 0xfffedu32, 0x1fffe8u32, 0x3fffebu32, 0x7ffff4u32,
+  0xfffff5u32, 0x1ffffefu32, 0x3ffffeeu32, 0x7fffff0u32, 0xffffffeu32, 0x0u32, 0x3ffffffeu32
+]
+
+private const HPACK_HUFF_CNT: Array<U32, 31> = [
+  0u32, 0u32, 0u32, 0u32, 0u32, 10u32, 26u32, 32u32,
+  6u32, 0u32, 5u32, 3u32, 2u32, 6u32, 2u32, 3u32,
+  0u32, 0u32, 0u32, 3u32, 8u32, 13u32, 26u32, 29u32,
+  12u32, 4u32, 15u32, 19u32, 29u32, 0u32, 3u32
+]
+
+private const HPACK_HUFF_OFF: Array<U32, 31> = [
+  0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 10u32, 36u32,
+  68u32, 74u32, 74u32, 79u32, 82u32, 84u32, 90u32, 92u32,
+  95u32, 95u32, 95u32, 95u32, 98u32, 106u32, 119u32, 145u32,
+  174u32, 186u32, 190u32, 205u32, 224u32, 253u32, 253u32
+]
+
+private const HPACK_HUFF_SYMS: Array<U8, 256> = [
+  48u8, 49u8, 50u8, 97u8, 99u8, 101u8, 105u8, 111u8, 115u8, 116u8, 32u8, 37u8, 45u8, 46u8, 47u8, 51u8,
+  52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 61u8, 65u8, 95u8, 98u8, 100u8, 102u8, 103u8, 104u8, 108u8, 109u8,
+  110u8, 112u8, 114u8, 117u8, 58u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8,
+  77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 89u8, 106u8, 107u8, 113u8, 118u8,
+  119u8, 120u8, 121u8, 122u8, 38u8, 42u8, 44u8, 59u8, 88u8, 90u8, 33u8, 34u8, 40u8, 41u8, 63u8, 39u8,
+  43u8, 124u8, 35u8, 62u8, 0u8, 36u8, 64u8, 91u8, 93u8, 126u8, 94u8, 125u8, 60u8, 96u8, 123u8, 92u8,
+  195u8, 208u8, 128u8, 130u8, 131u8, 162u8, 184u8, 194u8, 224u8, 226u8, 153u8, 161u8, 167u8, 172u8, 176u8, 177u8,
+  179u8, 209u8, 216u8, 217u8, 227u8, 229u8, 230u8, 129u8, 132u8, 133u8, 134u8, 136u8, 146u8, 154u8, 156u8, 160u8,
+  163u8, 164u8, 169u8, 170u8, 173u8, 178u8, 181u8, 185u8, 186u8, 187u8, 189u8, 190u8, 196u8, 198u8, 228u8, 232u8,
+  233u8, 1u8, 135u8, 137u8, 138u8, 139u8, 140u8, 141u8, 143u8, 147u8, 149u8, 150u8, 151u8, 152u8, 155u8, 157u8,
+  158u8, 165u8, 166u8, 168u8, 174u8, 175u8, 180u8, 182u8, 183u8, 188u8, 191u8, 197u8, 231u8, 239u8, 9u8, 142u8,
+  144u8, 145u8, 148u8, 159u8, 171u8, 206u8, 215u8, 225u8, 236u8, 237u8, 199u8, 207u8, 234u8, 235u8, 192u8, 193u8,
+  200u8, 201u8, 202u8, 205u8, 210u8, 213u8, 218u8, 219u8, 238u8, 240u8, 242u8, 243u8, 255u8, 203u8, 204u8, 211u8,
+  212u8, 214u8, 221u8, 222u8, 223u8, 241u8, 244u8, 245u8, 246u8, 247u8, 248u8, 250u8, 251u8, 252u8, 253u8, 254u8,
+  2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 11u8, 12u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8,
+  21u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 127u8, 220u8, 249u8, 10u8, 13u8, 22u8
+]
+
+// Huffman-encode `src` per RFC 7541 §5.2 & Appendix B (MSB-first, 1-bit EOS padding).
+fun hpackHuffmanEncode(src: &Bytes): Bytes {
+  var out = Bytes.withCapacity(src.len)
+  var acc = 0u64
+  var bits = 0u32
+  for (i in 0u64 until src.len) {
+    val idx = src[i].toU64()
+    val code = HPACK_HUFF_CODES[idx].toU64()
+    val len = HPACK_HUFF_LENS[idx].toU32()
+    acc = (acc << len) | code
+    bits = bits + len
+    while (bits >= 8u32) decreases (bits) {
+      bits = bits - 8u32
+      out.push(((acc >> bits) & 0xffu64).truncU8())
+    }
+  }
+  if (bits > 0u32) {
+    val pad = 8u32 - bits
+    val last = ((acc << pad) | ((1u64 << pad) - 1u64)) & 0xffu64
+    out.push(last.truncU8())
+  }
+  out
+}
+
+// Huffman-decode `src` per RFC 7541 §5.2 & Appendix B.
+// Strictly rejects EOS symbol in stream, non-1 padding bits, and padding > 7 bits.
+fun hpackHuffmanDecode(src: &Bytes): Result<Bytes, String> {
+  var out = Bytes.withCapacity(src.len * 2u64)
+  var cur = 0u32
+  var bits = 0u64
+  for (i in 0u64 until src.len) {
+    val byteVal = src[i]
+    for (b in 0u32 until 8u32) {
+      val bit = (byteVal.toU32() >> (7u32 - b)) & 1u32
+      cur = (cur << 1) | bit
+      bits = bits + 1u64
+      if (bits > 30u64) {
+        return Err("HPACK Huffman code exceeds 30 bits")
+      }
+      if (bits >= 5u64 && HPACK_HUFF_CNT[bits] > 0u32) {
+        val minC = HPACK_HUFF_MIN[bits]
+        val maxC = HPACK_HUFF_MAX[bits]
+        if (cur >= minC && cur <= maxC) {
+          val symIdx = HPACK_HUFF_OFF[bits].toU64() + (cur - minC).toU64()
+          if (symIdx >= 256u64) {
+            return Err("HPACK Huffman symbol index out of range")
+          }
+          out.push(HPACK_HUFF_SYMS[symIdx])
+          cur = 0u32
+          bits = 0u64
+        }
+      }
+      if (bits == 30u64 && cur == 0x3fffffffu32) {
+        return Err("HPACK Huffman stream contains EOS symbol")
+      }
+    }
+  }
+  if (bits > 7u64) {
+    return Err("HPACK Huffman trailing padding exceeds 7 bits")
+  }
+  if (bits > 0u64) {
+    val expectedPad = (1u32 << bits.truncU32()) - 1u32
+    if (cur != expectedPad) {
+      return Err("HPACK Huffman trailing padding bits are not all 1s")
+    }
+  }
+  Ok(out)
+}
+
+// ---- RFC 7541 §5.1: Integer Prefix Codec --------------------------------------------------
+
+// Encode an HPACK prefix integer (prefixBits in 1..=8) with top bits set from `prefixMask`.
+fun hpackEncodeInt(out: &mut Buf<U8>, prefixBits: U8, prefixMask: U8, value: U64) {
+  val maxPrefix = (1u64 << prefixBits.toU32()) - 1u64
+  if (value < maxPrefix) {
+    out.push(prefixMask | value.truncU8())
+    return
+  }
+  out.push(prefixMask | maxPrefix.truncU8())
+  var rem = value - maxPrefix
+  for (step in 0u64 until 10u64) {
+    if (rem < 128u64) {
+      out.push(rem.truncU8())
+      return
+    }
+    out.push(((rem & 0x7fu64) | 0x80u64).truncU8())
+    rem = rem >> 7
+  }
+}
+
+// Decode an HPACK prefix integer starting at `pos` with `prefixBits` (1..=8).
+fun hpackDecodeInt(buf: &Bytes, pos: U64, prefixBits: U8): Result<VarintDecode, String> {
+  if (pos >= buf.len) {
+    return Err("unexpected EOF while decoding HPACK integer")
+  }
+  val maxPrefix = (1u64 << prefixBits.toU32()) - 1u64
+  val first = buf[pos].toU64() & maxPrefix
+  if (first < maxPrefix) {
+    return Ok(VarintDecode(first, pos + 1u64))
+  }
+  var valAcc = maxPrefix
+  var shift = 0u64
+  var i = pos + 1u64
+  for (step in 0u64 until 10u64) {
+    if (i >= buf.len) {
+      return Err("truncated HPACK multi-byte integer")
+    }
+    val b = buf[i]
+    i = i + 1u64
+    if (shift >= 63u64 && (b & 0x7fu8) > 1u8) {
+      return Err("HPACK integer overflow")
+    }
+    valAcc = valAcc + ((b & 0x7fu8).toU64() << shift)
+    if ((b & 0x80u8) == 0u8) {
+      return Ok(VarintDecode(valAcc, i))
+    }
+    shift = shift + 7u64
+  }
+  Err("HPACK integer exceeds 10 continuation bytes")
+}
+
+// ---- RFC 7541 §5.2: String Literal Codec --------------------------------------------------
+
+private data HpackStringDecode(val value: String, val nextPos: U64)
+
+private fun hpackEncodeString(out: &mut Buf<U8>, s: &String, useHuffman: Bool) {
+  val raw = s.utf8
+  if (useHuffman) {
+    val huff = hpackHuffmanEncode(raw)
+    if (huff.len < raw.len) {
+      hpackEncodeInt(out, 7u8, 0x80u8, huff.len)
+      out.append(huff)
+      return
+    }
+  }
+  hpackEncodeInt(out, 7u8, 0x00u8, raw.len)
+  out.append(raw)
+}
+
+private fun hpackDecodeString(buf: &Bytes, pos: U64): Result<HpackStringDecode, String> {
+  if (pos >= buf.len) {
+    return Err("unexpected EOF while decoding HPACK string")
+  }
+  val isHuffman = (buf[pos] & 0x80u8) != 0u8
+  val lenDec = hpackDecodeInt(buf, pos, 7u8)?
+  val start = lenDec.nextPos
+  val byteLen = lenDec.value
+  if (start > buf.len || byteLen > buf.len - start) {
+    return Err("HPACK string length exceeds header block bounds")
+  }
+  val rawSlice = protoCopyRange(buf, start, start + byteLen)
+  val decodedBytes = if (isHuffman) {
+    hpackHuffmanDecode(rawSlice)?
+  } else {
+    rawSlice
+  }
+  Ok(HpackStringDecode(fromUtf8Lossy(decodedBytes), start + byteLen))
+}
+
+// ---- Dynamic FIFO Table (RFC 7541 §4) -----------------------------------------------------
+// Internally, newest entries are pushed to the back of `entries` (so index 62 maps to
+// `entries[entries.len - 1]`, index 63 to `entries[entries.len - 2]`, etc.) and eviction
+// drops from the front (`entries[0]`).
+
+@derive(Eq)
+data HpackDynamicTable(
+  val entries: Buf<HpackHeader>,
+  val size: U64,
+  val maxSize: U64
+)
+
+fun hpackDynamicTable(maxSize: U64): HpackDynamicTable =
+  HpackDynamicTable(Buf<HpackHeader>(), 0u64, maxSize)
+
+fun HpackDynamicTable.clone(&this): HpackDynamicTable {
+  var copy = Buf<HpackHeader>()
+  for (i in 0u64 until this.entries.len) {
+    copy.push(this.entries[i].clone())
+  }
+  HpackDynamicTable(copy, this.size, this.maxSize)
+}
+
+fun HpackDynamicTable.len(&this): U64 = this.entries.len
+
+// Evict oldest entries from front until `size <= targetMax`.
+private fun hpackEvictTo(entries: &Buf<HpackHeader>, curSize: U64, targetMax: U64): HpackDynamicTable {
+  var drop = 0u64
+  var sz = curSize
+  while (sz > targetMax && drop < entries.len) decreases (entries.len - drop) {
+    sz = sz - entries[drop].entrySize()
+    drop = drop + 1u64
+  }
+  var kept = Buf<HpackHeader>()
+  var i = drop
+  while (i < entries.len) decreases (entries.len - i) {
+    kept.push(entries[i].clone())
+    i = i + 1u64
+  }
+  HpackDynamicTable(kept, sz, targetMax)
+}
+
+fun HpackDynamicTable.setMaxSize(&mut this, newMax: U64) {
+  val evicted = hpackEvictTo(this.entries, this.size, newMax)
+  this = evicted
+}
+
+// Insert a new entry at logical front (index 62), evicting oldest entries as required by RFC 7541 §4.4.
+fun HpackDynamicTable.insert(&mut this, header: &HpackHeader) {
+  val entrySz = header.entrySize()
+  if (entrySz > this.maxSize) {
+    this = HpackDynamicTable(Buf<HpackHeader>(), 0u64, this.maxSize)
+    return
+  }
+  val needed = this.maxSize - entrySz
+  var next = hpackEvictTo(this.entries, this.size, needed)
+  var entries = next.entries.share()
+  entries.push(header.clone())
+  this = HpackDynamicTable(entries, next.size + entrySz, this.maxSize)
+}
+
+// Lookup 1-based HPACK index (1..=61 static, 62+ dynamic).
+fun HpackDynamicTable.get(&this, index: U64): HpackHeader? {
+  if (index == 0u64) { return null }
+  if (index <= HPACK_STATIC_COUNT) {
+    return hpackStaticEntry(index)
+  }
+  val dynIdx = index - HPACK_STATIC_COUNT - 1u64
+  if (dynIdx >= this.entries.len) { return null }
+  val vecPos = this.entries.len - 1u64 - dynIdx
+  this.entries[vecPos].clone()
+}
+
+// ---- HpackEncoder & HpackDecoder ----------------------------------------------------------
+
+data HpackEncoder(
+  val dynTable: HpackDynamicTable,
+  val useHuffman: Bool,
+  val useIndexing: Bool,
+  val pendingMaxSizeUpdate: Bool,
+  val pendingMaxSize: U64
+)
+
+fun hpackEncoder(): HpackEncoder =
+  HpackEncoder(hpackDynamicTable(HPACK_DEFAULT_TABLE_SIZE), true, true, false, HPACK_DEFAULT_TABLE_SIZE)
+
+fun hpackEncoderWithOptions(maxTableSize: U64, useHuffman: Bool, useIndexing: Bool): HpackEncoder =
+  HpackEncoder(hpackDynamicTable(maxTableSize), useHuffman, useIndexing, false, maxTableSize)
+
+fun HpackEncoder.clone(&this): HpackEncoder =
+  HpackEncoder(
+    this.dynTable.clone(),
+    this.useHuffman,
+    this.useIndexing,
+    this.pendingMaxSizeUpdate,
+    this.pendingMaxSize
+  )
+
+fun HpackEncoder.setMaxTableSize(&mut this, newMax: U64) {
+  var tbl = this.dynTable.clone()
+  tbl.setMaxSize(newMax)
+  this = HpackEncoder(tbl, this.useHuffman, this.useIndexing, true, newMax)
+}
+
+private data HpackMatch(val index: U64, val exactValue: Bool)
+
+private fun hpackFindMatch(tbl: &HpackDynamicTable, name: &String, value: &String): HpackMatch {
+  var nameOnlyIdx = 0u64
+  // Search static table first (1..=61)
+  for (i in 1u64 until HPACK_STATIC_COUNT + 1u64) {
+    val e = hpackStaticEntry(i)
+    if (e != null && e.name == name) {
+      if (e.value == value) {
+        return HpackMatch(i, true)
+      }
+      if (nameOnlyIdx == 0u64) {
+        nameOnlyIdx = i
+      }
+    }
+  }
+  // Search dynamic table (newest first: index 62 + dynIdx)
+  for (dynIdx in 0u64 until tbl.entries.len) {
+    val vecPos = tbl.entries.len - 1u64 - dynIdx
+    val e = tbl.entries[vecPos].share()
+    if (e.name == name) {
+      val fullIdx = HPACK_STATIC_COUNT + 1u64 + dynIdx
+      if (e.value == value) {
+        return HpackMatch(fullIdx, true)
+      }
+      if (nameOnlyIdx == 0u64) {
+        nameOnlyIdx = fullIdx
+      }
+    }
+  }
+  HpackMatch(nameOnlyIdx, false)
+}
+
+// Decide whether a header should be indexed in the dynamic table (sensitive auth headers are never indexed).
+private fun hpackIsSensitive(name: &String): Bool =
+  name == "authorization" || name == "cookie" || name == "proxy-authorization"
+
+// Encode a list of headers into an HPACK header block fragment.
+fun HpackEncoder.encode(&mut this, headers: &Buf<HpackHeader>): Bytes {
+  var out = Bytes.withCapacity(headers.len * 16u64)
+  var tbl = this.dynTable.clone()
+  val useHuff = this.useHuffman
+  val useIdx = this.useIndexing
+
+  if (this.pendingMaxSizeUpdate) {
+    hpackEncodeInt(out, 5u8, 0x20u8, this.pendingMaxSize)
+  }
+
+  for (i in 0u64 until headers.len) {
+    val h = headers[i].share()
+    val name = asciiLower(h.name)
+    val value = h.value.share()
+    val m = hpackFindMatch(tbl, name, value)
+    if (m.exactValue && m.index > 0u64) {
+      // Indexed Header Field Representation (RFC 7541 §6.1): 1xxxxxxx (7-bit prefix)
+      hpackEncodeInt(out, 7u8, 0x80u8, m.index)
+    } else if (hpackIsSensitive(name)) {
+      // Literal Header Field Never Indexed (RFC 7541 §6.2.3): 0001xxxx (4-bit prefix)
+      hpackEncodeInt(out, 4u8, 0x10u8, m.index)
+      if (m.index == 0u64) {
+        hpackEncodeString(out, name, useHuff)
+      }
+      hpackEncodeString(out, value, useHuff)
+    } else if (useIdx && (name.utf8.len + value.utf8.len + 32u64) <= tbl.maxSize) {
+      // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1): 01xxxxxx (6-bit prefix)
+      hpackEncodeInt(out, 6u8, 0x40u8, m.index)
+      if (m.index == 0u64) {
+        hpackEncodeString(out, name, useHuff)
+      }
+      hpackEncodeString(out, value, useHuff)
+      tbl.insert(HpackHeader(name, value))
+    } else {
+      // Literal Header Field Without Indexing (RFC 7541 §6.2.2): 0000xxxx (4-bit prefix)
+      hpackEncodeInt(out, 4u8, 0x00u8, m.index)
+      if (m.index == 0u64) {
+        hpackEncodeString(out, name, useHuff)
+      }
+      hpackEncodeString(out, value, useHuff)
+    }
+  }
+
+  this = HpackEncoder(tbl, useHuff, useIdx, false, this.pendingMaxSize)
+  out
+}
+
+data HpackDecoder(
+  val dynTable: HpackDynamicTable,
+  val maxAllowedTableSize: U64
+)
+
+fun hpackDecoder(): HpackDecoder =
+  HpackDecoder(hpackDynamicTable(HPACK_DEFAULT_TABLE_SIZE), HPACK_DEFAULT_TABLE_SIZE)
+
+fun hpackDecoderWithLimit(maxAllowedTableSize: U64): HpackDecoder =
+  HpackDecoder(hpackDynamicTable(maxAllowedTableSize), maxAllowedTableSize)
+
+fun HpackDecoder.clone(&this): HpackDecoder =
+  HpackDecoder(this.dynTable.clone(), this.maxAllowedTableSize)
+
+fun HpackDecoder.setMaxAllowedTableSize(&mut this, newLimit: U64) {
+  var tbl = this.dynTable.clone()
+  if (tbl.maxSize > newLimit) {
+    tbl.setMaxSize(newLimit)
+  }
+  this = HpackDecoder(tbl, newLimit)
+}
+
+// Decode an HPACK header block fragment into a list of headers, updating the dynamic table.
+fun HpackDecoder.decode(&mut this, block: &Bytes): Result<Buf<HpackHeader>, String> {
+  var out = Buf<HpackHeader>()
+  var tbl = this.dynTable.clone()
+  val limit = this.maxAllowedTableSize
+  var pos = 0u64
+  var allowSizeUpdate = true
+
+  while (pos < block.len) decreases (block.len - pos) {
+    val b = block[pos]
+    if ((b & 0x80u8) != 0u8) {
+      // 6.1 Indexed Header Field (1xxxxxxx, 7-bit prefix)
+      allowSizeUpdate = false
+      val idxDec = hpackDecodeInt(block, pos, 7u8)?
+      pos = idxDec.nextPos
+      if (idxDec.value == 0u64) {
+        return Err("HPACK indexed header field cannot use index 0")
+      }
+      val entry = tbl.get(idxDec.value)
+      if (entry == null) {
+        return Err("HPACK index out of range: ${idxDec.value}")
+      }
+      out.push(entry)
+    } else if ((b & 0xc0u8) == 0x40u8) {
+      // 6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx, 6-bit prefix)
+      allowSizeUpdate = false
+      val idxDec = hpackDecodeInt(block, pos, 6u8)?
+      pos = idxDec.nextPos
+      val name = if (idxDec.value == 0u64) {
+        val ns = hpackDecodeString(block, pos)?
+        pos = ns.nextPos
+        ns.value.share()
+      } else {
+        val entry = tbl.get(idxDec.value)
+        if (entry == null) {
+          return Err("HPACK name index out of range: ${idxDec.value}")
+        }
+        entry.name.share()
+      }
+      val vs = hpackDecodeString(block, pos)?
+      pos = vs.nextPos
+      val hdr = HpackHeader(name, vs.value.share())
+      tbl.insert(hdr)
+      out.push(hdr)
+    } else if ((b & 0xe0u8) == 0x20u8) {
+      // 6.3 Dynamic Table Size Update (001xxxxx, 5-bit prefix)
+      if (!allowSizeUpdate) {
+        return Err("HPACK dynamic table size update only allowed at start of header block")
+      }
+      val szDec = hpackDecodeInt(block, pos, 5u8)?
+      pos = szDec.nextPos
+      if (szDec.value > limit) {
+        return Err("HPACK dynamic table size update ${szDec.value} exceeds max $limit")
+      }
+      tbl.setMaxSize(szDec.value)
+    } else {
+      // 6.2.2 Literal Without Indexing (0000xxxx) or 6.2.3 Never Indexed (0001xxxx), 4-bit prefix
+      allowSizeUpdate = false
+      val idxDec = hpackDecodeInt(block, pos, 4u8)?
+      pos = idxDec.nextPos
+      val name = if (idxDec.value == 0u64) {
+        val ns = hpackDecodeString(block, pos)?
+        pos = ns.nextPos
+        ns.value.share()
+      } else {
+        val entry = tbl.get(idxDec.value)
+        if (entry == null) {
+          return Err("HPACK literal name index out of range: ${idxDec.value}")
+        }
+        entry.name.share()
+      }
+      val vs = hpackDecodeString(block, pos)?
+      pos = vs.nextPos
+      out.push(HpackHeader(name, vs.value.share()))
+    }
+  }
+
+  this = HpackDecoder(tbl, limit)
+  Ok(out)
+}
