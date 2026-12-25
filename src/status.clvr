@@ -1,0 +1,237 @@
+package clever_grpc
+
+import std.base64.{base64Decode, base64Encode}
+import std.strings.fromUtf8Lossy
+
+// Canonical gRPC status codes (0..16), grpc-message percent-encoding, and GrpcMetadata.
+// Spec: https://github.com/grpc/grpc/blob/master/doc/statuscodes.md
+
+const GRPC_OK: U32 = 0u32
+const GRPC_CANCELLED: U32 = 1u32
+const GRPC_UNKNOWN: U32 = 2u32
+const GRPC_INVALID_ARGUMENT: U32 = 3u32
+const GRPC_DEADLINE_EXCEEDED: U32 = 4u32
+const GRPC_NOT_FOUND: U32 = 5u32
+const GRPC_ALREADY_EXISTS: U32 = 6u32
+const GRPC_PERMISSION_DENIED: U32 = 7u32
+const GRPC_RESOURCE_EXHAUSTED: U32 = 8u32
+const GRPC_FAILED_PRECONDITION: U32 = 9u32
+const GRPC_ABORTED: U32 = 10u32
+const GRPC_OUT_OF_RANGE: U32 = 11u32
+const GRPC_UNIMPLEMENTED: U32 = 12u32
+const GRPC_INTERNAL: U32 = 13u32
+const GRPC_UNAVAILABLE: U32 = 14u32
+const GRPC_DATA_LOSS: U32 = 15u32
+const GRPC_UNAUTHENTICATED: U32 = 16u32
+
+fun grpcStatusName(code: U32): String {
+  if (code == GRPC_OK) { return "OK" }
+  if (code == GRPC_CANCELLED) { return "CANCELLED" }
+  if (code == GRPC_UNKNOWN) { return "UNKNOWN" }
+  if (code == GRPC_INVALID_ARGUMENT) { return "INVALID_ARGUMENT" }
+  if (code == GRPC_DEADLINE_EXCEEDED) { return "DEADLINE_EXCEEDED" }
+  if (code == GRPC_NOT_FOUND) { return "NOT_FOUND" }
+  if (code == GRPC_ALREADY_EXISTS) { return "ALREADY_EXISTS" }
+  if (code == GRPC_PERMISSION_DENIED) { return "PERMISSION_DENIED" }
+  if (code == GRPC_RESOURCE_EXHAUSTED) { return "RESOURCE_EXHAUSTED" }
+  if (code == GRPC_FAILED_PRECONDITION) { return "FAILED_PRECONDITION" }
+  if (code == GRPC_ABORTED) { return "ABORTED" }
+  if (code == GRPC_OUT_OF_RANGE) { return "OUT_OF_RANGE" }
+  if (code == GRPC_UNIMPLEMENTED) { return "UNIMPLEMENTED" }
+  if (code == GRPC_INTERNAL) { return "INTERNAL" }
+  if (code == GRPC_UNAVAILABLE) { return "UNAVAILABLE" }
+  if (code == GRPC_DATA_LOSS) { return "DATA_LOSS" }
+  if (code == GRPC_UNAUTHENTICATED) { return "UNAUTHENTICATED" }
+  "UNKNOWN($code)"
+}
+
+@derive(Eq)
+data GrpcStatus(val code: U32, val message: String)
+
+fun grpcOk(): GrpcStatus = GrpcStatus(GRPC_OK, "")
+
+fun GrpcStatus.isOk(&this): Bool = this.code == GRPC_OK
+
+fun GrpcStatus.clone(&this): GrpcStatus = GrpcStatus(this.code, this.message.share())
+
+fun GrpcStatus.format(&this): String {
+  val name = grpcStatusName(this.code)
+  if (this.message.utf8.len == 0u64) {
+    return "gRPC $name (${this.code})"
+  }
+  "gRPC $name (${this.code}): ${this.message}"
+}
+
+// ---- grpc-message percent-encoding (gRPC HTTP/2 spec) -------------------------------------
+
+private fun grpcHexUpper(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 55u8 + n }
+
+private fun grpcHexDigit(c: U8): U8 {
+  if (c >= 48u8 && c <= 57u8) { return c - 48u8 }
+  if (c >= 65u8 && c <= 70u8) { return c - 55u8 }
+  if (c >= 97u8 && c <= 102u8) { return c - 87u8 }
+  255u8
+}
+
+// Percent-encode a `grpc-message` string: bytes in 0x20..=0x7E except '%' (0x25) stay literal;
+// all other UTF-8 bytes are encoded as uppercase `%XX`.
+fun grpcPercentEncode(msg: &String): String {
+  val b = msg.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c >= 0x20u8 && c <= 0x7eu8 && c != 0x25u8) {
+      out.push(c)
+    } else {
+      out.push(0x25u8) // '%'
+      out.push(grpcHexUpper(c >> 4))
+      out.push(grpcHexUpper(c & 0x0fu8))
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+// Percent-decode a `grpc-message` header value back to UTF-8 text.
+// Per gRPC spec, invalid `%` sequences are preserved literally rather than failing the call.
+fun grpcPercentDecode(encoded: &String): String {
+  val b = encoded.utf8
+  var out = Bytes.withCapacity(b.len)
+  var i = 0u64
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == 0x25u8 && i + 2u64 < b.len) {
+      val hi = grpcHexDigit(b[i + 1u64])
+      val lo = grpcHexDigit(b[i + 2u64])
+      if (hi != 255u8 && lo != 255u8) {
+        out.push((hi << 4) | lo)
+        i = i + 3u64
+      } else {
+        out.push(b[i])
+        i = i + 1u64
+      }
+    } else {
+      out.push(b[i])
+      i = i + 1u64
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+// ---- ASCII lowercase & base64 helpers for GrpcMetadata ------------------------------------
+
+fun asciiLower(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c >= 65u8 && c <= 90u8) {
+      out.push(c + 32u8)
+    } else {
+      out.push(c)
+    }
+  }
+  fromUtf8Lossy(out)
+}
+
+fun isBinaryHeaderKey(key: &String): Bool {
+  val lower = asciiLower(key)
+  val b = lower.utf8
+  b.len >= 4u64 &&
+    b[b.len - 4u64] == 45u8 &&  // '-'
+    b[b.len - 3u64] == 98u8 &&  // 'b'
+    b[b.len - 2u64] == 105u8 && // 'i'
+    b[b.len - 1u64] == 110u8    // 'n'
+}
+
+// Decode a standard base64 string, automatically padding unpadded input (per gRPC `-bin` header rules).
+fun grpcBase64DecodeFlexible(src: &Bytes): Bytes? {
+  // Strip optional ASCII whitespace
+  var clean = Bytes.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    val c = src[i]
+    if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) {
+      clean.push(c)
+    }
+  }
+  val rem = clean.len % 4u64
+  if (rem == 1u64) { return null }
+  if (rem == 2u64) {
+    clean.push(61u8)
+    clean.push(61u8)
+  } else if (rem == 3u64) {
+    clean.push(61u8)
+  }
+  base64Decode(clean)
+}
+
+// ---- GrpcMetadata -------------------------------------------------------------------------
+
+@derive(Eq)
+data GrpcMetaEntry(val key: String, val value: String)
+
+@derive(Eq)
+data GrpcMetadata(val entries: Buf<GrpcMetaEntry>)
+
+fun emptyMetadata(): GrpcMetadata = GrpcMetadata(Buf<GrpcMetaEntry>())
+
+fun GrpcMetadata.clone(&this): GrpcMetadata {
+  var out = Buf<GrpcMetaEntry>()
+  for (i in 0u64 until this.entries.len) {
+    val e = this.entries[i].share()
+    out.push(GrpcMetaEntry(e.key.share(), e.value.share()))
+  }
+  GrpcMetadata(out)
+}
+
+fun GrpcMetadata.len(&this): U64 = this.entries.len
+
+// Append an ASCII metadata header (key normalized to lowercase).
+fun GrpcMetadata.insert(&mut this, key: &String, value: &String) {
+  var entries = this.entries.share()
+  this = GrpcMetadata(Buf<GrpcMetaEntry>())
+  entries.push(GrpcMetaEntry(asciiLower(key), value.share()))
+  this = GrpcMetadata(entries)
+}
+
+// Append a binary (`-bin`) metadata header, base64-encoding the payload.
+// Automatically appends `-bin` to the key if not already present.
+fun GrpcMetadata.insertBin(&mut this, key: &String, payload: &Bytes) {
+  val normKey = asciiLower(key)
+  val binKey = if (isBinaryHeaderKey(normKey)) { normKey } else { "$normKey-bin" }
+  val encoded = base64Encode(payload)
+  this.insert(binKey, encoded)
+}
+
+// Return the first value matching `key` (case-insensitive), or null.
+fun GrpcMetadata.get(&this, key: &String): String? {
+  val norm = asciiLower(key)
+  for (i in 0u64 until this.entries.len) {
+    if (this.entries[i].key == norm) {
+      return this.entries[i].value.share()
+    }
+  }
+  null
+}
+
+// Return all values matching `key` (case-insensitive).
+fun GrpcMetadata.getAll(&this, key: &String): Buf<String> {
+  val norm = asciiLower(key)
+  var out = Buf<String>()
+  for (i in 0u64 until this.entries.len) {
+    if (this.entries[i].key == norm) {
+      out.push(this.entries[i].value.share())
+    }
+  }
+  out
+}
+
+// Retrieve and base64-decode a binary (`-bin`) metadata header.
+fun GrpcMetadata.getBin(&this, key: &String): Result<Bytes?, String> {
+  val norm = asciiLower(key)
+  val binKey = if (isBinaryHeaderKey(norm)) { norm } else { "$norm-bin" }
+  val v = this.get(binKey)
+  if (v == null) { return Ok(null) }
+  val dec = grpcBase64DecodeFlexible(v.utf8)
+  if (dec == null) { return Err("invalid base64 in binary metadata header: $binKey") }
+  Ok(dec)
+}

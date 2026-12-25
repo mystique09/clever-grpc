@@ -1,0 +1,10 @@
+package clever_grpc
+
+// Pure CleverLang Protocol Buffers v3 + gRPC / gRPC-Web library (0 unsafe, 0 extern).
+// All modules in `src/` belong to the root `clever_grpc` package:
+// - proto.clvr:     Protobuf v3 binary wire codec (varint, zigzag, fixed, float/double, ProtoWriter, ProtoReader)
+// - status.clvr:    gRPC status codes (0..16), percent-encoding for grpc-message, GrpcMetadata (ASCII & -bin)
+// - framing.clvr:   gRPC 5-byte frames, gRPC-Web 0x80 trailers, gRPC-Web base64 text codec, HTTP/2 binary frames
+// - transport.clvr: GrpcUrl parser & GrpcStream over Net (plain TCP + TLS 1.3 via tls13)
+// - client.clvr:    GrpcWebClient (binary & text unary calls) and GrpcWebServer (tonic-web / CORS compatible)
+// - laws.clvr:      Property-based & deterministic specification laws

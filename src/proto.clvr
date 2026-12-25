@@ -1,0 +1,518 @@
+package clever_grpc
+
+// Pure CleverLang Protocol Buffers v3 binary wire codec.
+// Spec: https://protobuf.dev/programming-guides/encoding/
+
+const WIRE_VARINT: U8 = 0u8
+const WIRE_FIXED64: U8 = 1u8
+const WIRE_LEN: U8 = 2u8
+const WIRE_START_GROUP: U8 = 3u8
+const WIRE_END_GROUP: U8 = 4u8
+const WIRE_FIXED32: U8 = 5u8
+
+// ---- Shared slice helper ------------------------------------------------------------------
+
+fun protoCopyRange(b: &Bytes, from: U64, to: U64): Bytes {
+  val n = if (to > from && from < b.len) {
+    val end = if (to <= b.len) { to } else { b.len }
+    end - from
+  } else {
+    0u64
+  }
+  var out = Bytes.withCapacity(n)
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+// ---- Varint (Base-128 LEB128) codec -------------------------------------------------------
+
+@derive(Eq)
+data VarintDecode(val value: U64, val nextPos: U64)
+
+fun encodeVarint(out: &mut Buf<U8>, v: U64) {
+  var x = v
+  for (step in 0u64 until 10u64) {
+    if (x < 0x80u64) {
+      out.push(x.truncU8())
+      return
+    }
+    out.push(((x & 0x7fu64) | 0x80u64).truncU8())
+    x = x >> 7
+  }
+}
+
+fun varintToBytes(v: U64): Bytes {
+  var out = Bytes.withCapacity(10u64)
+  encodeVarint(out, v)
+  out
+}
+
+// Decode an unsigned 64-bit Protobuf varint starting at `pos`.
+// Enforces the 10-byte limit and rejects 64-bit overflow on the 10th byte.
+fun decodeVarint(buf: &Bytes, pos: U64): Result<VarintDecode, String> {
+  if (pos >= buf.len) {
+    return Err("unexpected EOF while decoding varint")
+  }
+  var result = 0u64
+  var shift = 0u64
+  var i = pos
+  for (step in 0u64 until 10u64) {
+    if (i >= buf.len) {
+      return Err("truncated varint")
+    }
+    val b = buf[i]
+    i = i + 1u64
+    if (step == 9u64) {
+      // 10th byte can only carry bit 63 (0x00 or 0x01) with continuation bit cleared.
+      if (b > 1u8) {
+        return Err("varint overflow (exceeds 64 bits)")
+      }
+      result = result | (b.toU64() << 63)
+      return Ok(VarintDecode(result, i))
+    }
+    val low = (b & 0x7fu8).toU64()
+    result = result | (low << shift)
+    if ((b & 0x80u8) == 0u8) {
+      return Ok(VarintDecode(result, i))
+    }
+    shift = shift + 7u64
+  }
+  Err("varint exceeds 10 bytes")
+}
+
+// ---- ZigZag signed integer codecs ---------------------------------------------------------
+
+fun zigzagEncode32(v: I32): U32 {
+  val u = v.truncU32()
+  val mask = if (v < 0i32) { 0xffffffffu32 } else { 0u32 }
+  (u << 1) ^ mask
+}
+
+fun zigzagDecode32(n: U32): I32 {
+  val half = n >> 1
+  if ((n & 1u32) == 0u32) {
+    half.truncI32()
+  } else {
+    (half ^ 0xffffffffu32).truncI32()
+  }
+}
+
+fun zigzagEncode64(v: I64): U64 {
+  val u = v.truncU64()
+  val mask = if (v < 0i64) { 0xffffffffffffffffu64 } else { 0u64 }
+  (u << 1) ^ mask
+}
+
+fun zigzagDecode64(n: U64): I64 {
+  val half = n >> 1
+  if ((n & 1u64) == 0u64) {
+    half.truncI64()
+  } else {
+    (half ^ 0xffffffffffffffffu64).truncI64()
+  }
+}
+
+// ---- Little-endian fixed32 / fixed64 / float / double codecs ------------------------------
+
+fun pushLe32(out: &mut Buf<U8>, v: U32) {
+  out.push((v & 0xffu32).truncU8())
+  out.push(((v >> 8) & 0xffu32).truncU8())
+  out.push(((v >> 16) & 0xffu32).truncU8())
+  out.push((v >> 24).truncU8())
+}
+
+fun pushLe64(out: &mut Buf<U8>, v: U64) {
+  pushLe32(out, (v & 0xffffffffu64).truncU32())
+  pushLe32(out, (v >> 32).truncU32())
+}
+
+fun readLe32(b: &Bytes, pos: U64): U32
+  requires pos + 4u64 <= b.len
+{
+  b[pos].toU32() |
+    (b[pos + 1u64].toU32() << 8) |
+    (b[pos + 2u64].toU32() << 16) |
+    (b[pos + 3u64].toU32() << 24)
+}
+
+fun readLe64(b: &Bytes, pos: U64): U64
+  requires pos + 8u64 <= b.len
+{
+  readLe32(b, pos).toU64() | (readLe32(b, pos + 4u64).toU64() << 32)
+}
+
+fun pushFloatLe(out: &mut Buf<U8>, v: F32) {
+  pushLe32(out, v.toBits())
+}
+
+fun readFloatLe(b: &Bytes, pos: U64): F32
+  requires pos + 4u64 <= b.len
+{
+  F32.fromBits(readLe32(b, pos))
+}
+
+fun pushDoubleLe(out: &mut Buf<U8>, v: F64) {
+  pushLe64(out, v.toBits())
+}
+
+fun readDoubleLe(b: &Bytes, pos: U64): F64
+  requires pos + 8u64 <= b.len
+{
+  F64.fromBits(readLe64(b, pos))
+}
+
+// ---- ProtoWriter builder ------------------------------------------------------------------
+
+data ProtoWriter(val buf: Bytes)
+
+fun protoWriter(): ProtoWriter = ProtoWriter(Bytes())
+
+fun protoWriterWithCapacity(cap: U64): ProtoWriter = ProtoWriter(Bytes.withCapacity(cap))
+
+private fun pushProtoTag(out: &mut Buf<U8>, fieldNum: U32, wireType: U8) {
+  val tag = (fieldNum.toU64() << 3) | (wireType & 0x07u8).toU64()
+  encodeVarint(out, tag)
+}
+
+fun ProtoWriter.writeVarint(&mut this, fieldNum: U32, v: U64) {
+  var b = this.buf.share()
+  this = ProtoWriter(Bytes())
+  pushProtoTag(b, fieldNum, WIRE_VARINT)
+  encodeVarint(b, v)
+  this = ProtoWriter(b)
+}
+
+fun ProtoWriter.writeBool(&mut this, fieldNum: U32, v: Bool) {
+  this.writeVarint(fieldNum, if (v) { 1u64 } else { 0u64 })
+}
+
+fun ProtoWriter.writeInt32(&mut this, fieldNum: U32, v: I32) {
+  // Protobuf spec: negative int32 values are sign-extended to 64-bit two's complement (10-byte varint).
+  this.writeVarint(fieldNum, v.toI64().truncU64())
+}
+
+fun ProtoWriter.writeInt64(&mut this, fieldNum: U32, v: I64) {
+  this.writeVarint(fieldNum, v.truncU64())
+}
+
+fun ProtoWriter.writeUInt32(&mut this, fieldNum: U32, v: U32) {
+  this.writeVarint(fieldNum, v.toU64())
+}
+
+fun ProtoWriter.writeUInt64(&mut this, fieldNum: U32, v: U64) {
+  this.writeVarint(fieldNum, v)
+}
+
+fun ProtoWriter.writeSint32(&mut this, fieldNum: U32, v: I32) {
+  this.writeVarint(fieldNum, zigzagEncode32(v).toU64())
+}
+
+fun ProtoWriter.writeSint64(&mut this, fieldNum: U32, v: I64) {
+  this.writeVarint(fieldNum, zigzagEncode64(v))
+}
+
+fun ProtoWriter.writeFixed32(&mut this, fieldNum: U32, v: U32) {
+  var b = this.buf.share()
+  this = ProtoWriter(Bytes())
+  pushProtoTag(b, fieldNum, WIRE_FIXED32)
+  pushLe32(b, v)
+  this = ProtoWriter(b)
+}
+
+fun ProtoWriter.writeSfixed32(&mut this, fieldNum: U32, v: I32) {
+  this.writeFixed32(fieldNum, v.truncU32())
+}
+
+fun ProtoWriter.writeFixed64(&mut this, fieldNum: U32, v: U64) {
+  var b = this.buf.share()
+  this = ProtoWriter(Bytes())
+  pushProtoTag(b, fieldNum, WIRE_FIXED64)
+  pushLe64(b, v)
+  this = ProtoWriter(b)
+}
+
+fun ProtoWriter.writeSfixed64(&mut this, fieldNum: U32, v: I64) {
+  this.writeFixed64(fieldNum, v.truncU64())
+}
+
+fun ProtoWriter.writeFloat(&mut this, fieldNum: U32, v: F32) {
+  this.writeFixed32(fieldNum, v.toBits())
+}
+
+fun ProtoWriter.writeDouble(&mut this, fieldNum: U32, v: F64) {
+  this.writeFixed64(fieldNum, v.toBits())
+}
+
+fun ProtoWriter.writeBytes(&mut this, fieldNum: U32, payload: &Bytes) {
+  var b = this.buf.share()
+  this = ProtoWriter(Bytes())
+  pushProtoTag(b, fieldNum, WIRE_LEN)
+  encodeVarint(b, payload.len)
+  b.append(payload)
+  this = ProtoWriter(b)
+}
+
+fun ProtoWriter.writeString(&mut this, fieldNum: U32, s: &String) {
+  this.writeBytes(fieldNum, s.utf8)
+}
+
+fun ProtoWriter.writeMessage(&mut this, fieldNum: U32, msgBytes: &Bytes) {
+  this.writeBytes(fieldNum, msgBytes)
+}
+
+fun ProtoWriter.writePackedVarints(&mut this, fieldNum: U32, values: &Buf<U64>) {
+  var packed = Bytes.withCapacity(values.len * 2u64)
+  for (i in 0u64 until values.len) {
+    encodeVarint(packed, values[i])
+  }
+  this.writeBytes(fieldNum, packed)
+}
+
+fun ProtoWriter.finish(&this): Bytes = this.buf.share()
+
+// ---- ProtoReader streaming field iterator -------------------------------------------------
+
+@derive(Eq)
+data ProtoField(
+  val fieldNum: U32,
+  val wireType: U8,
+  val varintVal: U64,
+  val fixed32Val: U32,
+  val fixed64Val: U64,
+  val rawBytes: Bytes
+)
+
+@derive(Eq)
+enum ProtoFieldResult {
+  End,
+  Field(val field: ProtoField),
+  Error(val reason: String)
+}
+
+data ProtoReader(val buf: Bytes, val pos: U64, val limit: U64)
+
+fun protoReader(payload: &Bytes): ProtoReader =
+  ProtoReader(protoCopyRange(payload, 0u64, payload.len), 0u64, payload.len)
+
+fun ProtoReader.remaining(&this): U64 =
+  if (this.pos < this.limit) { this.limit - this.pos } else { 0u64 }
+
+// Skip an unread field body according to its wire type (for low-level tag-only consumers).
+fun ProtoReader.skipUnknown(&mut this, wireType: U8): Result<Bool, String> {
+  if (wireType == WIRE_VARINT) {
+    val dec = decodeVarint(this.buf, this.pos)
+    return when (dec) {
+      is Ok -> {
+        if (dec.value.nextPos > this.limit) { return Err("varint exceeds message limit") }
+        this = this.copy(pos = dec.value.nextPos)
+        Ok(true)
+      }
+      is Err -> Err(dec.error.share())
+    }
+  }
+  if (wireType == WIRE_FIXED64) {
+    if (this.pos + 8u64 > this.limit || this.pos + 8u64 > this.buf.len) {
+      return Err("truncated fixed64 while skipping unknown field")
+    }
+    this = this.copy(pos = this.pos + 8u64)
+    return Ok(true)
+  }
+  if (wireType == WIRE_LEN) {
+    val dec = decodeVarint(this.buf, this.pos)
+    val lenDec = when (dec) {
+      is Ok -> dec.value
+      is Err -> return Err(dec.error.share())
+    }
+    val bodyStart = lenDec.nextPos
+    val bodyLen = lenDec.value
+    if (bodyStart > this.limit || bodyLen > this.limit - bodyStart || bodyStart + bodyLen > this.buf.len) {
+      return Err("length-delimited field exceeds message limit")
+    }
+    this = this.copy(pos = bodyStart + bodyLen)
+    return Ok(true)
+  }
+  if (wireType == WIRE_FIXED32) {
+    if (this.pos + 4u64 > this.limit || this.pos + 4u64 > this.buf.len) {
+      return Err("truncated fixed32 while skipping unknown field")
+    }
+    this = this.copy(pos = this.pos + 4u64)
+    return Ok(true)
+  }
+  Err("unsupported protobuf wire type: $wireType")
+}
+
+// Read the next tagged Protobuf field from the stream.
+fun ProtoReader.nextField(&mut this): ProtoFieldResult {
+  if (this.pos >= this.limit || this.pos >= this.buf.len) {
+    return ProtoFieldResult.End
+  }
+  val tagRes = decodeVarint(this.buf, this.pos)
+  val tagDec = when (tagRes) {
+    is Ok -> tagRes.value
+    is Err -> return ProtoFieldResult.Error(tagRes.error.share())
+  }
+  if (tagDec.nextPos > this.limit) {
+    return ProtoFieldResult.Error("field tag exceeds message limit")
+  }
+  val tag = tagDec.value
+  val wireType = (tag & 0x07u64).truncU8()
+  val fieldNum64 = tag >> 3
+  if (fieldNum64 == 0u64 || fieldNum64 > 0x1fffffffu64) {
+    return ProtoFieldResult.Error("invalid protobuf field number: $fieldNum64")
+  }
+  val fieldNum = fieldNum64.truncU32()
+  val p = tagDec.nextPos
+
+  if (wireType == WIRE_VARINT) {
+    val valRes = decodeVarint(this.buf, p)
+    val valDec = when (valRes) {
+      is Ok -> valRes.value
+      is Err -> return ProtoFieldResult.Error(valRes.error.share())
+    }
+    if (valDec.nextPos > this.limit) {
+      return ProtoFieldResult.Error("varint value exceeds message limit")
+    }
+    this = this.copy(pos = valDec.nextPos)
+    return ProtoFieldResult.Field(ProtoField(fieldNum, wireType, valDec.value, 0u32, 0u64, Bytes()))
+  }
+
+  if (wireType == WIRE_FIXED64) {
+    if (p + 8u64 > this.limit || p + 8u64 > this.buf.len) {
+      return ProtoFieldResult.Error("truncated fixed64 field")
+    }
+    val v = readLe64(this.buf, p)
+    this = this.copy(pos = p + 8u64)
+    return ProtoFieldResult.Field(ProtoField(fieldNum, wireType, 0u64, 0u32, v, Bytes()))
+  }
+
+  if (wireType == WIRE_LEN) {
+    val lenRes = decodeVarint(this.buf, p)
+    val lenDec = when (lenRes) {
+      is Ok -> lenRes.value
+      is Err -> return ProtoFieldResult.Error(lenRes.error.share())
+    }
+    val start = lenDec.nextPos
+    val bodyLen = lenDec.value
+    if (start > this.limit || bodyLen > this.limit - start || start + bodyLen > this.buf.len) {
+      return ProtoFieldResult.Error("length-delimited field exceeds message bounds")
+    }
+    val slice = protoCopyRange(this.buf, start, start + bodyLen)
+    this = this.copy(pos = start + bodyLen)
+    return ProtoFieldResult.Field(ProtoField(fieldNum, wireType, 0u64, 0u32, 0u64, slice))
+  }
+
+  if (wireType == WIRE_FIXED32) {
+    if (p + 4u64 > this.limit || p + 4u64 > this.buf.len) {
+      return ProtoFieldResult.Error("truncated fixed32 field")
+    }
+    val v = readLe32(this.buf, p)
+    this = this.copy(pos = p + 4u64)
+    return ProtoFieldResult.Field(ProtoField(fieldNum, wireType, 0u64, v, 0u64, Bytes()))
+  }
+
+  ProtoFieldResult.Error("unsupported protobuf wire type: $wireType")
+}
+
+// ---- ProtoField typed extractors ----------------------------------------------------------
+
+fun ProtoField.asBytes(&this): Result<Bytes, String> {
+  if (this.wireType != WIRE_LEN) { return Err("expected length-delimited field, got wire type ${this.wireType}") }
+  Ok(this.rawBytes.share())
+}
+
+fun ProtoField.asString(&this): Result<String, String> {
+  val raw = this.asBytes()?
+  val s = String.fromUtf8(raw)
+  if (s == null) { return Err("protobuf string field is not valid UTF-8") }
+  Ok(s)
+}
+
+fun ProtoField.asBool(&this): Result<Bool, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for bool") }
+  Ok(this.varintVal != 0u64)
+}
+
+fun ProtoField.asInt32(&this): Result<I32, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for int32") }
+  Ok(this.varintVal.truncU32().truncI32())
+}
+
+fun ProtoField.asInt64(&this): Result<I64, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for int64") }
+  Ok(this.varintVal.truncI64())
+}
+
+fun ProtoField.asUInt32(&this): Result<U32, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for uint32") }
+  Ok(this.varintVal.truncU32())
+}
+
+fun ProtoField.asUInt64(&this): Result<U64, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for uint64") }
+  Ok(this.varintVal)
+}
+
+fun ProtoField.asSint32(&this): Result<I32, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for sint32") }
+  Ok(zigzagDecode32(this.varintVal.truncU32()))
+}
+
+fun ProtoField.asSint64(&this): Result<I64, String> {
+  if (this.wireType != WIRE_VARINT) { return Err("expected varint field for sint64") }
+  Ok(zigzagDecode64(this.varintVal))
+}
+
+fun ProtoField.asFixed32(&this): Result<U32, String> {
+  if (this.wireType != WIRE_FIXED32) { return Err("expected fixed32 field") }
+  Ok(this.fixed32Val)
+}
+
+fun ProtoField.asSfixed32(&this): Result<I32, String> {
+  if (this.wireType != WIRE_FIXED32) { return Err("expected fixed32 field for sfixed32") }
+  Ok(this.fixed32Val.truncI32())
+}
+
+fun ProtoField.asFixed64(&this): Result<U64, String> {
+  if (this.wireType != WIRE_FIXED64) { return Err("expected fixed64 field") }
+  Ok(this.fixed64Val)
+}
+
+fun ProtoField.asSfixed64(&this): Result<I64, String> {
+  if (this.wireType != WIRE_FIXED64) { return Err("expected fixed64 field for sfixed64") }
+  Ok(this.fixed64Val.truncI64())
+}
+
+fun ProtoField.asFloat(&this): Result<F32, String> {
+  if (this.wireType != WIRE_FIXED32) { return Err("expected fixed32 field for float") }
+  Ok(F32.fromBits(this.fixed32Val))
+}
+
+fun ProtoField.asDouble(&this): Result<F64, String> {
+  if (this.wireType != WIRE_FIXED64) { return Err("expected fixed64 field for double") }
+  Ok(F64.fromBits(this.fixed64Val))
+}
+
+fun ProtoField.asSubReader(&this): Result<ProtoReader, String> {
+  val raw = this.asBytes()?
+  Ok(protoReader(raw))
+}
+
+fun ProtoField.asPackedVarints(&this): Result<Buf<U64>, String> {
+  val raw = this.asBytes()?
+  var out = Buf<U64>()
+  var pos = 0u64
+  while (pos < raw.len) decreases (raw.len - pos) {
+    val dec = decodeVarint(raw, pos)
+    val d = when (dec) {
+      is Ok -> dec.value
+      is Err -> return Err(dec.error.share())
+    }
+    out.push(d.value)
+    pos = d.nextPos
+  }
+  Ok(out)
+}

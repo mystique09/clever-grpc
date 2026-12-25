@@ -1,0 +1,849 @@
+package clever_grpc
+
+import std.strings.{fromUtf8Lossy, parseU64, stringBuilder}
+
+// gRPC-Web Client & Server over HTTP/1.1 (TCP / TLS 1.3), compatible with `tonic-web`,
+// Envoy gRPC-Web, and browser gRPC-Web clients (binary + text + CORS preflight).
+
+const CONTENT_TYPE_GRPC_WEB_PROTO: String = "application/grpc-web+proto"
+const CONTENT_TYPE_GRPC_WEB_TEXT: String = "application/grpc-web-text"
+
+@derive(Eq)
+data GrpcResponse(
+  val payload: Bytes,
+  val headers: GrpcMetadata,
+  val trailers: GrpcMetadata
+)
+
+@derive(Eq)
+data HttpMessage(
+  val startLine: String,
+  val statusCode: U32,
+  val headers: GrpcMetadata,
+  val body: Bytes
+)
+
+// ---- HTTP/1.1 Parsing Helpers -------------------------------------------------------------
+
+private fun findCrlfCrlf(b: &Bytes, from: U64): U64 {
+  if (b.len < 4u64 || from + 4u64 > b.len) { return b.len }
+  var i = from
+  while (i + 3u64 < b.len) decreases (b.len - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8) {
+      return i
+    }
+    i = i + 1u64
+  }
+  b.len
+}
+
+private fun findCrlf(b: &Bytes, from: U64): U64 {
+  if (b.len < 2u64 || from + 2u64 > b.len) { return b.len }
+  var i = from
+  while (i + 1u64 < b.len) decreases (b.len - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8) {
+      return i
+    }
+    i = i + 1u64
+  }
+  b.len
+}
+
+private fun trimHeaderSlice(b: &Bytes, from: U64, to: U64): Bytes {
+  var lo = from
+  var hi = to
+  while (lo < hi && lo < b.len && (b[lo] == 32u8 || b[lo] == 9u8)) decreases (hi - lo) {
+    lo = lo + 1u64
+  }
+  while (hi > lo && hi <= b.len && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8)) decreases (hi - lo) {
+    hi = hi - 1u64
+  }
+  protoCopyRange(b, lo, hi)
+}
+
+private fun strContainsAscii(haystack: &String, needle: &String): Bool {
+  val h = haystack.utf8
+  val n = needle.utf8
+  if (n.len == 0u64) { return true }
+  if (n.len > h.len) { return false }
+  val limit = h.len - n.len
+  for (i in 0u64 until limit + 1u64) {
+    var ok = true
+    for (j in 0u64 until n.len) {
+      if (h[i + j] != n[j]) { ok = false; break }
+    }
+    if (ok) { return true }
+  }
+  false
+}
+
+private fun parseHttpStatusCode(startLine: &String): U32 {
+  val b = startLine.utf8
+  // Format: "HTTP/1.1 200 OK"
+  var sp1 = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 32u8) { sp1 = i; break }
+  }
+  if (sp1 + 4u64 > b.len) { return 0u32 }
+  val codeStr = fromUtf8Lossy(protoCopyRange(b, sp1 + 1u64, sp1 + 4u64))
+  val pr = parseU64(codeStr, 10u32)
+  when (pr) {
+    is Ok -> pr.value.truncU32()
+    is Err -> 0u32
+  }
+}
+
+private data ParsedHead(
+  val startLine: String,
+  val statusCode: U32,
+  val headers: GrpcMetadata
+)
+
+private fun parseHttpHead(headBytes: &Bytes): Result<ParsedHead, String> {
+  val firstEnd = findCrlf(headBytes, 0u64)
+  val startLine = fromUtf8Lossy(protoCopyRange(headBytes, 0u64, firstEnd))
+  val statusCode = parseHttpStatusCode(startLine)
+  var headers = emptyMetadata()
+
+  var lineStart = if (firstEnd + 2u64 <= headBytes.len) { firstEnd + 2u64 } else { headBytes.len }
+  while (lineStart < headBytes.len) decreases (headBytes.len - lineStart) {
+    val lineEnd = findCrlf(headBytes, lineStart)
+    if (lineEnd > lineStart) {
+      var colon = lineEnd
+      var j = lineStart
+      while (j < lineEnd) decreases (lineEnd - j) {
+        if (headBytes[j] == 58u8) { colon = j; break }
+        j = j + 1u64
+      }
+      if (colon < lineEnd) {
+        val k = asciiLower(fromUtf8Lossy(trimHeaderSlice(headBytes, lineStart, colon)))
+        val v = fromUtf8Lossy(trimHeaderSlice(headBytes, colon + 1u64, lineEnd))
+        headers.insert(k, v)
+      }
+    }
+    lineStart = if (lineEnd + 2u64 <= headBytes.len) { lineEnd + 2u64 } else { headBytes.len }
+  }
+  Ok(ParsedHead(startLine, statusCode, headers))
+}
+
+private fun consumeRxPrefix(stream: &mut GrpcStream, n: U64): Bytes {
+  val avail = if (stream.rxBuf.len > stream.rxPos) { stream.rxBuf.len - stream.rxPos } else { 0u64 }
+  val take = if (n <= avail) { n } else { avail }
+  val out = protoCopyRange(stream.rxBuf, stream.rxPos, stream.rxPos + take)
+  val newPos = stream.rxPos + take
+  if (newPos >= stream.rxBuf.len) {
+    stream = stream.copy(rxBuf = Bytes(), rxPos = 0u64)
+  } else {
+    stream = stream.copy(rxPos = newPos)
+  }
+  out
+}
+
+private fun readExactFromStream(stream: &mut GrpcStream, net: &mut Net, want: U64, timeoutMs: U64): Result<Bytes, String> {
+  if (want == 0u64) { return Ok(Bytes()) }
+  for (step in 0u64 until 1048576u64) {
+    val avail = if (stream.rxBuf.len > stream.rxPos) { stream.rxBuf.len - stream.rxPos } else { 0u64 }
+    if (avail >= want) {
+      return Ok(consumeRxPrefix(stream, want))
+    }
+    val got = stream.readIntoRx(net, timeoutMs)?
+    if (got == 0u64) {
+      return Err("unexpected EOF while reading HTTP body (wanted $want bytes, had $avail)")
+    }
+  }
+  Err("exceeded read iterations while reading HTTP body")
+}
+
+private fun readLineFromStream(stream: &mut GrpcStream, net: &mut Net, timeoutMs: U64): Result<Bytes, String> {
+  for (step in 0u64 until 1048576u64) {
+    val crlf = findCrlf(stream.rxBuf, stream.rxPos)
+    if (crlf < stream.rxBuf.len) {
+      val lineLen = crlf - stream.rxPos
+      val line = consumeRxPrefix(stream, lineLen)
+      consumeRxPrefix(stream, 2u64)
+      return Ok(line)
+    }
+    val got = stream.readIntoRx(net, timeoutMs)?
+    if (got == 0u64) {
+      return Err("unexpected EOF while reading chunked HTTP line")
+    }
+  }
+  Err("exceeded read iterations while reading HTTP line")
+}
+
+private fun readChunkedBodyFromStream(stream: &mut GrpcStream, net: &mut Net, timeoutMs: U64): Result<Bytes, String> {
+  var out = Bytes()
+  for (step in 0u64 until 1048576u64) {
+    val sizeLine = readLineFromStream(stream, net, timeoutMs)?
+    // Strip optional chunk extension after ';'
+    var semi = sizeLine.len
+    for (i in 0u64 until sizeLine.len) {
+      if (sizeLine[i] == 59u8) { semi = i; break }
+    }
+    val hexStr = fromUtf8Lossy(trimHeaderSlice(sizeLine, 0u64, semi))
+    val pr = parseU64(hexStr, 16u32)
+    val chunkSize = when (pr) {
+      is Ok -> pr.value
+      is Err -> return Err("invalid HTTP chunk size: $hexStr")
+    }
+    if (chunkSize == 0u64) {
+      // Drain trailing headers up to empty line
+      for (t in 0u64 until 1024u64) {
+        val trLine = readLineFromStream(stream, net, timeoutMs)?
+        if (trLine.len == 0u64) { break }
+      }
+      return Ok(out)
+    }
+    val chunk = readExactFromStream(stream, net, chunkSize, timeoutMs)?
+    out.append(chunk)
+    readExactFromStream(stream, net, 2u64, timeoutMs)? // trailing CRLF
+  }
+  Err("exceeded max chunks in HTTP chunked response")
+}
+
+// Read a complete HTTP/1.1 request or response from a GrpcStream.
+fun readHttpMessage(stream: &mut GrpcStream, net: &mut Net, timeoutMs: U64): Result<HttpMessage, String> {
+  var headEnd = stream.rxBuf.len
+  for (step in 0u64 until 1048576u64) {
+    val idx = findCrlfCrlf(stream.rxBuf, stream.rxPos)
+    if (idx < stream.rxBuf.len) {
+      headEnd = idx
+      break
+    }
+    if (stream.rxBuf.len - stream.rxPos > 65536u64) {
+      return Err("HTTP header block exceeds 64 KiB")
+    }
+    val got = stream.readIntoRx(net, timeoutMs)?
+    if (got == 0u64) {
+      return Err("connection closed before HTTP headers completed")
+    }
+  }
+
+  val headLen = headEnd - stream.rxPos
+  val headBytes = consumeRxPrefix(stream, headLen)
+  consumeRxPrefix(stream, 4u64) // consume "\r\n\r\n"
+
+  val head = parseHttpHead(headBytes)?
+  val teOpt = head.headers.get("transfer-encoding")
+  val isChunked = if (teOpt != null) {
+    strContainsAscii(asciiLower(teOpt), "chunked")
+  } else {
+    false
+  }
+
+  if (isChunked) {
+    val body = readChunkedBodyFromStream(stream, net, timeoutMs)?
+    return Ok(HttpMessage(head.startLine.share(), head.statusCode, head.headers.clone(), body))
+  }
+
+  val clOpt = head.headers.get("content-length")
+  if (clOpt != null) {
+    val clStr = clOpt.share()
+    val pr = parseU64(clStr, 10u32)
+    val contentLen = when (pr) {
+      is Ok -> pr.value
+      is Err -> return Err("invalid Content-Length header: $clStr")
+    }
+    val body = readExactFromStream(stream, net, contentLen, timeoutMs)?
+    return Ok(HttpMessage(head.startLine.share(), head.statusCode, head.headers.clone(), body))
+  }
+
+  // No Content-Length and not chunked: empty body for 204 / OPTIONS / HEAD / requests
+  Ok(HttpMessage(head.startLine.share(), head.statusCode, head.headers.clone(), Bytes()))
+}
+
+// Map non-200 HTTP status codes to gRPC status codes per gRPC HTTP/2 spec.
+private fun httpStatusToGrpcCode(httpCode: U32): U32 {
+  if (httpCode == 400u32) { return GRPC_INTERNAL }
+  if (httpCode == 401u32) { return GRPC_UNAUTHENTICATED }
+  if (httpCode == 403u32) { return GRPC_PERMISSION_DENIED }
+  if (httpCode == 404u32) { return GRPC_UNIMPLEMENTED }
+  if (httpCode == 429u32 || httpCode == 502u32 || httpCode == 503u32 || httpCode == 504u32) {
+    return GRPC_UNAVAILABLE
+  }
+  GRPC_UNKNOWN
+}
+
+private fun isReservedHttpHeader(lowerKey: &String): Bool =
+  lowerKey == "host" ||
+    lowerKey == "content-type" ||
+    lowerKey == "content-length" ||
+    lowerKey == "transfer-encoding" ||
+    lowerKey == "connection" ||
+    lowerKey == "x-grpc-web" ||
+    lowerKey == "accept"
+
+// ---- GrpcWebClient ------------------------------------------------------------------------
+
+data GrpcWebClient(
+  val endpoint: GrpcUrl,
+  val stream: GrpcStream,
+  val timeoutMs: U64
+)
+
+fun grpcWebConnectTls(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &String,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<GrpcWebClient, GrpcStatus> {
+  val epRes = parseGrpcUrl(url)
+  val ep = when (epRes) {
+    is Ok -> epRes.value.clone()
+    is Err -> return Err(GrpcStatus(GRPC_INVALID_ARGUMENT, epRes.error.share()))
+  }
+  val stRes = grpcStreamOpen(net, rng, ep, caAnchors, nowSecs, timeoutMs)
+  val stream = when (stRes) {
+    is Ok -> stRes.value.share()
+    is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, stRes.error.share()))
+  }
+  Ok(GrpcWebClient(ep, stream, timeoutMs))
+}
+
+fun grpcWebConnect(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &String
+): Result<GrpcWebClient, GrpcStatus> {
+  val emptyAnchors = Buf<Bytes>()
+  grpcWebConnectTls(net, rng, url, emptyAnchors, 0u64, 15000u64)
+}
+
+fun GrpcWebClient.close(&mut this, net: &mut Net) {
+  var st = this.stream.share()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  st.close(net)
+}
+
+private fun buildRpcPath(basePath: &String, service: &String, method: &String): String {
+  var sb = stringBuilder()
+  if (basePath.utf8.len > 0u64) {
+    sb.add(basePath)
+  }
+  sb.add("/")
+  sb.add(service)
+  sb.add("/")
+  sb.add(method)
+  sb.build()
+}
+
+private fun buildHostHeader(ep: &GrpcUrl): String {
+  val isDefault = (!ep.isTls && ep.port == 80u64) || (ep.isTls && ep.port == 443u64)
+  if (isDefault) { return ep.host.share() }
+  var sb = stringBuilder()
+  sb.add(ep.host)
+  sb.add(":")
+  sb.addU64(ep.port)
+  sb.build()
+}
+
+// Send a gRPC-Web unary request (binary `application/grpc-web+proto` or text `application/grpc-web-text`).
+fun GrpcWebClient.sendUnaryRaw(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata,
+  useText: Bool
+): Result<Bool, GrpcStatus> {
+  val frame = encodeGrpcFrame(reqBytes, false)
+  val body = if (useText) { encodeGrpcWebText(frame) } else { frame }
+  val contentType = if (useText) { CONTENT_TYPE_GRPC_WEB_TEXT } else { CONTENT_TYPE_GRPC_WEB_PROTO }
+  val rpcPath = buildRpcPath(this.endpoint.basePath, service, method)
+  val hostHdr = buildHostHeader(this.endpoint)
+
+  var sb = stringBuilder()
+  sb.add("POST ")
+  sb.add(rpcPath)
+  sb.add(" HTTP/1.1\r\n")
+  sb.add("Host: ")
+  sb.add(hostHdr)
+  sb.add("\r\n")
+  sb.add("Content-Type: ")
+  sb.add(contentType)
+  sb.add("\r\n")
+  sb.add("Accept: ")
+  sb.add(contentType)
+  sb.add("\r\n")
+  sb.add("X-Grpc-Web: 1\r\n")
+  sb.add("X-User-Agent: clever-grpc/0.1.0\r\n")
+  sb.add("Connection: keep-alive\r\n")
+  sb.add("Content-Length: ")
+  sb.addU64(body.len)
+  sb.add("\r\n")
+  for (i in 0u64 until metadata.entries.len) {
+    val k = asciiLower(metadata.entries[i].key)
+    if (!isReservedHttpHeader(k)) {
+      sb.add(k)
+      sb.add(": ")
+      sb.add(metadata.entries[i].value)
+      sb.add("\r\n")
+    }
+  }
+  sb.add("\r\n")
+
+  var wire = sb.build().utf8
+  wire.append(body)
+
+  var st = this.stream.share()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  val wr = st.writeAll(net, wire)
+  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs)
+  when (wr) {
+    is Ok -> Ok(true)
+    is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, wr.error.share()))
+  }
+}
+
+// Receive and decode a gRPC-Web unary response (handles binary, text, and trailers-only responses).
+fun GrpcWebClient.recvUnaryResponse(&mut this, net: &mut Net): Result<GrpcResponse, GrpcStatus> {
+  var st = this.stream.share()
+  val timeoutMs = this.timeoutMs
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs)
+  val msgRes = readHttpMessage(st, net, timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs)
+
+  val msg = when (msgRes) {
+    is Ok -> msgRes.value.share()
+    is Err -> return Err(GrpcStatus(GRPC_UNAVAILABLE, msgRes.error.share()))
+  }
+
+  if (msg.statusCode != 200u32) {
+    return Err(GrpcStatus(httpStatusToGrpcCode(msg.statusCode), "HTTP ${msg.statusCode}: ${msg.startLine}"))
+  }
+
+  // Check for trailers-only response (grpc-status directly in HTTP headers, empty body)
+  val hdrStatusOpt = msg.headers.get("grpc-status")
+  if (hdrStatusOpt != null && msg.body.len == 0u64) {
+    val hdrStatus = hdrStatusOpt.share()
+    val pr = parseU64(hdrStatus, 10u32)
+    val code = when (pr) {
+      is Ok -> pr.value.truncU32()
+      is Err -> return Err(GrpcStatus(GRPC_INTERNAL, "invalid grpc-status header: $hdrStatus"))
+    }
+    val msgHdr = msg.headers.get("grpc-message")
+    val decodedMsg = if (msgHdr != null) { grpcPercentDecode(msgHdr) } else { "" }
+    if (code != GRPC_OK) {
+      return Err(GrpcStatus(code, decodedMsg))
+    }
+    return Ok(GrpcResponse(Bytes(), msg.headers.clone(), emptyMetadata()))
+  }
+
+  val ctOpt = msg.headers.get("content-type")
+  val isTextResp = if (ctOpt != null) {
+    strContainsAscii(asciiLower(ctOpt), "grpc-web-text")
+  } else {
+    false
+  }
+
+  val binBody = if (isTextResp) {
+    val dec = decodeGrpcWebText(msg.body)
+    when (dec) {
+      is Ok -> dec.value.share()
+      is Err -> return Err(GrpcStatus(GRPC_INTERNAL, dec.error.share()))
+    }
+  } else {
+    msg.body.share()
+  }
+
+  val parsedRes = decodeGrpcWebBody(binBody)
+  val parsed = when (parsedRes) {
+    is Ok -> parsedRes.value.share()
+    is Err -> return Err(GrpcStatus(GRPC_INTERNAL, parsedRes.error.share()))
+  }
+
+  if (parsed.hasTrailers) {
+    if (!parsed.status.isOk()) {
+      return Err(parsed.status.clone())
+    }
+    return Ok(GrpcResponse(parsed.payload.share(), msg.headers.clone(), parsed.trailers.clone()))
+  }
+
+  // Fallback: grpc-status carried in HTTP headers alongside a data frame
+  if (hdrStatusOpt != null) {
+    val hdrStatus = hdrStatusOpt.share()
+    val pr = parseU64(hdrStatus, 10u32)
+    val code = when (pr) {
+      is Ok -> pr.value.truncU32()
+      is Err -> return Err(GrpcStatus(GRPC_INTERNAL, "invalid grpc-status header: $hdrStatus"))
+    }
+    val msgHdr = msg.headers.get("grpc-message")
+    val decodedMsg = if (msgHdr != null) { grpcPercentDecode(msgHdr) } else { "" }
+    if (code != GRPC_OK) {
+      return Err(GrpcStatus(code, decodedMsg))
+    }
+    return Ok(GrpcResponse(parsed.payload.share(), msg.headers.clone(), emptyMetadata()))
+  }
+
+  Err(GrpcStatus(GRPC_INTERNAL, "gRPC-Web response missing grpc-status trailer"))
+}
+
+// Send a binary `application/grpc-web+proto` request without waiting for the reply yet.
+fun GrpcWebClient.sendUnaryRequest(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<Bool, GrpcStatus> =
+  this.sendUnaryRaw(net, service, method, reqBytes, metadata, false)
+
+// Send a base64 `application/grpc-web-text` request without waiting for the reply yet.
+fun GrpcWebClient.sendUnaryTextRequest(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<Bool, GrpcStatus> =
+  this.sendUnaryRaw(net, service, method, reqBytes, metadata, true)
+
+// Perform a synchronous unary gRPC-Web call (`application/grpc-web+proto`).
+fun GrpcWebClient.unaryCall(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<GrpcResponse, GrpcStatus> {
+  this.sendUnaryRequest(net, service, method, reqBytes, metadata)?
+  this.recvUnaryResponse(net)
+}
+
+// Perform a synchronous unary gRPC-Web text call (`application/grpc-web-text`).
+fun GrpcWebClient.unaryCallText(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  reqBytes: &Bytes,
+  metadata: &GrpcMetadata
+): Result<GrpcResponse, GrpcStatus> {
+  this.sendUnaryTextRequest(net, service, method, reqBytes, metadata)?
+  this.recvUnaryResponse(net)
+}
+
+// Send an HTTP CORS preflight OPTIONS request.
+fun GrpcWebClient.sendOptionsPreflight(
+  &mut this,
+  net: &mut Net,
+  service: &String,
+  method: &String,
+  origin: &String
+): Result<Bool, GrpcStatus> {
+  val rpcPath = buildRpcPath(this.endpoint.basePath, service, method)
+  val hostHdr = buildHostHeader(this.endpoint)
+  var sb = stringBuilder()
+  sb.add("OPTIONS ")
+  sb.add(rpcPath)
+  sb.add(" HTTP/1.1\r\n")
+  sb.add("Host: ")
+  sb.add(hostHdr)
+  sb.add("\r\n")
+  sb.add("Origin: ")
+  sb.add(origin)
+  sb.add("\r\n")
+  sb.add("Access-Control-Request-Method: POST\r\n")
+  sb.add("Access-Control-Request-Headers: content-type, x-grpc-web, x-user-agent\r\n")
+  sb.add("Connection: keep-alive\r\n")
+  sb.add("Content-Length: 0\r\n\r\n")
+
+  var st = this.stream.share()
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), this.timeoutMs)
+  val wr = st.writeAll(net, sb.build().utf8)
+  this = GrpcWebClient(this.endpoint.clone(), st, this.timeoutMs)
+  when (wr) {
+    is Ok -> Ok(true)
+    is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, wr.error.share()))
+  }
+}
+
+fun GrpcWebClient.recvRawHttp(&mut this, net: &mut Net): Result<HttpMessage, GrpcStatus> {
+  var st = this.stream.share()
+  val timeoutMs = this.timeoutMs
+  this = GrpcWebClient(this.endpoint.clone(), grpcStreamClosed(), timeoutMs)
+  val msgRes = readHttpMessage(st, net, timeoutMs)
+  this = GrpcWebClient(this.endpoint.clone(), st, timeoutMs)
+  when (msgRes) {
+    is Ok -> Ok(msgRes.value.share())
+    is Err -> Err(GrpcStatus(GRPC_UNAVAILABLE, msgRes.error.share()))
+  }
+}
+
+// ---- GrpcWebServer (tonic-web & browser gRPC-Web compatible) ------------------------------
+
+data GrpcWebServer(
+  val listener: U64,
+  val port: U64,
+  val timeoutMs: U64
+)
+
+@derive(Eq)
+data GrpcWebRequest(
+  val conn: U64,
+  val httpMethod: String,
+  val path: String,
+  val service: String,
+  val method: String,
+  val isText: Bool,
+  val payload: Bytes,
+  val metadata: GrpcMetadata,
+  val headers: GrpcMetadata
+)
+
+fun grpcWebListen(net: &mut Net, host: &String, port: U64): Result<GrpcWebServer, String> {
+  val l = if (host.utf8.len == 0u64) {
+    net.listen(port)
+  } else {
+    net.listenOn(host.utf8, port)
+  }
+  if (l == 0u64) {
+    return Err("failed to bind gRPC-Web listener on $host:$port")
+  }
+  val boundPort = net.port(l)
+  val actualPort = if (boundPort != 0u64) { boundPort } else { port }
+  Ok(GrpcWebServer(l, actualPort, 15000u64))
+}
+
+fun GrpcWebServer.close(&mut this, net: &mut Net) {
+  if (this.listener != 0u64) {
+    net.close(this.listener)
+    this = GrpcWebServer(0u64, 0u64, this.timeoutMs)
+  }
+}
+
+private data RpcPathParts(val service: String, val method: String)
+
+private fun splitRpcPath(path: &String): RpcPathParts {
+  val b = path.utf8
+  // Strip optional query string
+  var end = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 63u8) { end = i; break }
+  }
+  // Find last '/' separating service and method
+  var lastSlash = end
+  for (i in 0u64 until end) {
+    if (b[i] == 47u8) { lastSlash = i }
+  }
+  if (lastSlash >= end) {
+    return RpcPathParts("", fromUtf8Lossy(protoCopyRange(b, 0u64, end)))
+  }
+  val method = fromUtf8Lossy(protoCopyRange(b, lastSlash + 1u64, end))
+  // Service is between previous '/' (or start) and lastSlash
+  var prevSlash = 0u64
+  var hasPrev = false
+  for (i in 0u64 until lastSlash) {
+    if (b[i] == 47u8) { prevSlash = i; hasPrev = true }
+  }
+  val svcStart = if (hasPrev) { prevSlash + 1u64 } else { 0u64 }
+  val service = fromUtf8Lossy(protoCopyRange(b, svcStart, lastSlash))
+  RpcPathParts(service, method)
+}
+
+private data ReqLineParts(val httpMethod: String, val path: String)
+
+private fun parseRequestLine(startLine: &String): Result<ReqLineParts, String> {
+  val b = startLine.utf8
+  var sp1 = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == 32u8) { sp1 = i; break }
+  }
+  if (sp1 >= b.len) { return Err("malformed HTTP request line: $startLine") }
+  var sp2 = b.len
+  for (i in sp1 + 1u64 until b.len) {
+    if (b[i] == 32u8) { sp2 = i; break }
+  }
+  if (sp2 >= b.len) { return Err("malformed HTTP request line: $startLine") }
+  val m = fromUtf8Lossy(protoCopyRange(b, 0u64, sp1))
+  val p = fromUtf8Lossy(protoCopyRange(b, sp1 + 1u64, sp2))
+  Ok(ReqLineParts(m, p))
+}
+
+// Read and decode a single gRPC-Web (or CORS OPTIONS) request on an already-accepted TCP socket.
+fun grpcWebReadRequestOnConn(net: &mut Net, conn: U64, timeoutMs: U64): Result<GrpcWebRequest, String> {
+  var st = grpcStreamFromSocket(conn)
+  val httpMsg = readHttpMessage(st, net, timeoutMs)?
+  val rl = parseRequestLine(httpMsg.startLine)?
+  val parts = splitRpcPath(rl.path)
+
+  val ctOpt = httpMsg.headers.get("content-type")
+  val isText = if (ctOpt != null) {
+    strContainsAscii(asciiLower(ctOpt), "grpc-web-text")
+  } else {
+    false
+  }
+
+  // Extract custom metadata (all non-reserved HTTP headers)
+  var meta = emptyMetadata()
+  for (i in 0u64 until httpMsg.headers.entries.len) {
+    val k = httpMsg.headers.entries[i].key.share()
+    if (!isReservedHttpHeader(k)) {
+      meta.insert(k, httpMsg.headers.entries[i].value)
+    }
+  }
+
+  if (rl.httpMethod == "OPTIONS") {
+    return Ok(
+      GrpcWebRequest(
+        conn,
+        rl.httpMethod.share(),
+        rl.path.share(),
+        parts.service.share(),
+        parts.method.share(),
+        isText,
+        Bytes(),
+        meta,
+        httpMsg.headers.clone()
+      )
+    )
+  }
+
+  val binBody = if (isText) {
+    decodeGrpcWebText(httpMsg.body)?
+  } else {
+    httpMsg.body.share()
+  }
+
+  var payload = Bytes()
+  if (binBody.len > 0u64) {
+    val dec = tryDecodeGrpcFrame(binBody, 0u64)
+    when (dec) {
+      is GrpcFrameDecode.Frame -> {
+        if (dec.frame.compressed) {
+          return Err("compressed gRPC-Web request frames are not supported without a compressor")
+        }
+        payload = dec.frame.payload.share()
+      }
+      is GrpcFrameDecode.Incomplete -> return Err("incomplete gRPC-Web request frame")
+      is GrpcFrameDecode.Error -> return Err(dec.reason.share())
+    }
+  }
+
+  Ok(
+    GrpcWebRequest(
+      conn,
+      rl.httpMethod.share(),
+      rl.path.share(),
+      parts.service.share(),
+      parts.method.share(),
+      isText,
+      payload,
+      meta,
+      httpMsg.headers.clone()
+    )
+  )
+}
+
+// Accept a new TCP connection from `server` and read the first gRPC-Web request on it.
+fun grpcWebAcceptRequest(net: &mut Net, server: &GrpcWebServer): Result<GrpcWebRequest, String> {
+  val conn = net.accept(server.listener)
+  if (conn == 0u64) {
+    return Err("net.accept failed on gRPC-Web server")
+  }
+  net.setNoDelay(conn, 1u64)
+  grpcWebReadRequestOnConn(net, conn, server.timeoutMs)
+}
+
+private fun appendCorsHeaders(sb: &mut StringBuilder) {
+  sb.add("Access-Control-Allow-Origin: *\r\n")
+  sb.add("Access-Control-Expose-Headers: grpc-status, grpc-message, grpc-status-details-bin\r\n")
+}
+
+// Send an OK gRPC-Web unary response (automatically matches binary or text format from `req.isText`).
+fun grpcWebSendResponse(
+  net: &mut Net,
+  req: &GrpcWebRequest,
+  respBytes: &Bytes,
+  respHeaders: &GrpcMetadata,
+  respTrailers: &GrpcMetadata
+): Result<Bool, String> {
+  var binFrames = encodeGrpcFrame(respBytes, false)
+  val trFrame = encodeGrpcWebTrailers(grpcOk(), respTrailers)
+  binFrames.append(trFrame)
+
+  val body = if (req.isText) { encodeGrpcWebText(binFrames) } else { binFrames }
+  val contentType = if (req.isText) { CONTENT_TYPE_GRPC_WEB_TEXT } else { CONTENT_TYPE_GRPC_WEB_PROTO }
+
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 200 OK\r\n")
+  sb.add("Content-Type: ")
+  sb.add(contentType)
+  sb.add("\r\n")
+  sb.add("Content-Length: ")
+  sb.addU64(body.len)
+  sb.add("\r\n")
+  sb.add("Connection: keep-alive\r\n")
+  appendCorsHeaders(sb)
+  for (i in 0u64 until respHeaders.entries.len) {
+    val k = asciiLower(respHeaders.entries[i].key)
+    if (!isReservedHttpHeader(k)) {
+      sb.add(k)
+      sb.add(": ")
+      sb.add(respHeaders.entries[i].value)
+      sb.add("\r\n")
+    }
+  }
+  sb.add("\r\n")
+
+  var wire = sb.build().utf8
+  wire.append(body)
+  if (!grpcSendAllRaw(net, req.conn, wire)) {
+    return Err("failed sending gRPC-Web response")
+  }
+  Ok(true)
+}
+
+// Send a gRPC-Web error status response (trailer frame carrying `status` and optional trailers).
+fun grpcWebSendError(
+  net: &mut Net,
+  req: &GrpcWebRequest,
+  status: &GrpcStatus,
+  respTrailers: &GrpcMetadata
+): Result<Bool, String> {
+  val trFrame = encodeGrpcWebTrailers(status, respTrailers)
+  val body = if (req.isText) { encodeGrpcWebText(trFrame) } else { trFrame }
+  val contentType = if (req.isText) { CONTENT_TYPE_GRPC_WEB_TEXT } else { CONTENT_TYPE_GRPC_WEB_PROTO }
+
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 200 OK\r\n")
+  sb.add("Content-Type: ")
+  sb.add(contentType)
+  sb.add("\r\n")
+  sb.add("Content-Length: ")
+  sb.addU64(body.len)
+  sb.add("\r\n")
+  sb.add("Connection: keep-alive\r\n")
+  appendCorsHeaders(sb)
+  sb.add("\r\n")
+
+  var wire = sb.build().utf8
+  wire.append(body)
+  if (!grpcSendAllRaw(net, req.conn, wire)) {
+    return Err("failed sending gRPC-Web error response")
+  }
+  Ok(true)
+}
+
+// Respond to a browser CORS preflight OPTIONS request for gRPC-Web (`tonic-web` compatible).
+fun grpcWebHandleOptions(net: &mut Net, req: &GrpcWebRequest): Result<Bool, String> {
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 204 No Content\r\n")
+  sb.add("Access-Control-Allow-Origin: *\r\n")
+  sb.add("Access-Control-Allow-Methods: POST, OPTIONS\r\n")
+  sb.add("Access-Control-Allow-Headers: content-type, x-grpc-web, x-user-agent, grpc-timeout, authorization\r\n")
+  sb.add("Access-Control-Expose-Headers: grpc-status, grpc-message, grpc-status-details-bin\r\n")
+  sb.add("Access-Control-Max-Age: 86400\r\n")
+  sb.add("Content-Length: 0\r\n")
+  sb.add("Connection: keep-alive\r\n\r\n")
+  if (!grpcSendAllRaw(net, req.conn, sb.build().utf8)) {
+    return Err("failed sending CORS OPTIONS response")
+  }
+  Ok(true)
+}

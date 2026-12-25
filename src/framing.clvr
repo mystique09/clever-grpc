@@ -1,0 +1,435 @@
+package clever_grpc
+
+import std.base64.{base64Decode, base64Encode}
+import std.strings.{fromUtf8Lossy, parseU64, stringBuilder}
+
+// gRPC 5-byte framing, gRPC-Web trailer frames (0x80), gRPC-Web text (base64),
+// and HTTP/2 binary frame codec (RFC 9113).
+
+const GRPC_FLAG_UNCOMPRESSED: U8 = 0x00u8
+const GRPC_FLAG_COMPRESSED: U8 = 0x01u8
+const GRPC_FLAG_TRAILERS: U8 = 0x80u8
+const GRPC_FLAG_TRAILERS_COMPRESSED: U8 = 0x81u8
+
+// Maximum single gRPC message frame size (64 MiB safety cap).
+const GRPC_MAX_FRAME_LEN: U32 = 67108864u32
+
+// ---- Big-endian helpers -------------------------------------------------------------------
+
+fun grpcPushBe16(out: &mut Buf<U8>, v: U16) {
+  out.push((v >> 8).truncU8())
+  out.push((v & 0xffu16).truncU8())
+}
+
+fun grpcPushBe24(out: &mut Buf<U8>, v: U32) {
+  out.push(((v >> 16) & 0xffu32).truncU8())
+  out.push(((v >> 8) & 0xffu32).truncU8())
+  out.push((v & 0xffu32).truncU8())
+}
+
+fun grpcPushBe32(out: &mut Buf<U8>, v: U32) {
+  out.push((v >> 24).truncU8())
+  out.push(((v >> 16) & 0xffu32).truncU8())
+  out.push(((v >> 8) & 0xffu32).truncU8())
+  out.push((v & 0xffu32).truncU8())
+}
+
+fun grpcReadBe16(b: &Bytes, pos: U64): U16
+  requires pos + 2u64 <= b.len
+{
+  (b[pos].toU16() << 8) | b[pos + 1u64].toU16()
+}
+
+fun grpcReadBe24(b: &Bytes, pos: U64): U32
+  requires pos + 3u64 <= b.len
+{
+  (b[pos].toU32() << 16) |
+    (b[pos + 1u64].toU32() << 8) |
+    b[pos + 2u64].toU32()
+}
+
+fun grpcReadBe32(b: &Bytes, pos: U64): U32
+  requires pos + 4u64 <= b.len
+{
+  (b[pos].toU32() << 24) |
+    (b[pos + 1u64].toU32() << 16) |
+    (b[pos + 2u64].toU32() << 8) |
+    b[pos + 3u64].toU32()
+}
+
+// ---- gRPC 5-byte Length-Prefixed Frame codec ----------------------------------------------
+
+@derive(Eq)
+data GrpcFrame(
+  val flags: U8,
+  val compressed: Bool,
+  val isTrailer: Bool,
+  val payload: Bytes
+)
+
+@derive(Eq)
+enum GrpcFrameDecode {
+  Incomplete,
+  Frame(val frame: GrpcFrame, val nextPos: U64),
+  Error(val reason: String)
+}
+
+// Encode a 5-byte length-prefixed gRPC message frame:
+// [flags: 1B (0x00 or 0x01)] [length: 4B BE] [payload]
+fun encodeGrpcFrame(payload: &Bytes, compressed: Bool): Bytes {
+  var out = Bytes.withCapacity(5u64 + payload.len)
+  out.push(if (compressed) { GRPC_FLAG_COMPRESSED } else { GRPC_FLAG_UNCOMPRESSED })
+  grpcPushBe32(out, payload.len.truncU32())
+  out.append(payload)
+  out
+}
+
+// Encode a raw gRPC / gRPC-Web frame with an explicit flag byte (e.g. 0x80 for trailers).
+fun encodeGrpcRawFrame(flags: U8, payload: &Bytes): Bytes {
+  var out = Bytes.withCapacity(5u64 + payload.len)
+  out.push(flags)
+  grpcPushBe32(out, payload.len.truncU32())
+  out.append(payload)
+  out
+}
+
+// Streaming decoder for a 5-byte length-prefixed gRPC / gRPC-Web frame at `pos`.
+fun tryDecodeGrpcFrame(buf: &Bytes, pos: U64): GrpcFrameDecode {
+  if (pos + 5u64 > buf.len) {
+    return GrpcFrameDecode.Incomplete
+  }
+  val flags = buf[pos]
+  if (flags != GRPC_FLAG_UNCOMPRESSED &&
+    flags != GRPC_FLAG_COMPRESSED &&
+    flags != GRPC_FLAG_TRAILERS &&
+    flags != GRPC_FLAG_TRAILERS_COMPRESSED) {
+    return GrpcFrameDecode.Error("invalid gRPC frame flags byte: $flags")
+  }
+  val len32 = grpcReadBe32(buf, pos + 1u64)
+  if (len32 > GRPC_MAX_FRAME_LEN) {
+    return GrpcFrameDecode.Error("gRPC frame length $len32 exceeds safety limit")
+  }
+  val bodyLen = len32.toU64()
+  if (bodyLen > buf.len - (pos + 5u64)) {
+    return GrpcFrameDecode.Incomplete
+  }
+  val payload = protoCopyRange(buf, pos + 5u64, pos + 5u64 + bodyLen)
+  val compressed = (flags & 0x01u8) != 0u8
+  val isTrailer = (flags & 0x80u8) != 0u8
+  GrpcFrameDecode.Frame(GrpcFrame(flags, compressed, isTrailer, payload), pos + 5u64 + bodyLen)
+}
+
+// ---- gRPC-Web Trailer Frame (0x80) codec --------------------------------------------------
+
+@derive(Eq)
+data GrpcWebTrailers(val status: GrpcStatus, val metadata: GrpcMetadata)
+
+// Encode a gRPC-Web trailer frame (flag byte 0x80 + 4B BE length + CRLF ASCII headers).
+fun encodeGrpcWebTrailers(status: &GrpcStatus, trailers: &GrpcMetadata): Bytes {
+  var sb = stringBuilder()
+  sb.add("grpc-status: ")
+  sb.addU64(status.code.toU64())
+  sb.add("\r\n")
+  if (status.message.utf8.len > 0u64) {
+    sb.add("grpc-message: ")
+    sb.add(grpcPercentEncode(status.message))
+    sb.add("\r\n")
+  }
+  for (i in 0u64 until trailers.entries.len) {
+    val k = asciiLower(trailers.entries[i].key)
+    if (k != "grpc-status" && k != "grpc-message") {
+      sb.add(k)
+      sb.add(": ")
+      sb.add(trailers.entries[i].value)
+      sb.add("\r\n")
+    }
+  }
+  val headerBytes = sb.build().utf8
+  encodeGrpcRawFrame(GRPC_FLAG_TRAILERS, headerBytes)
+}
+
+private fun trimAsciiBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  var lo = from
+  var hi = to
+  while (lo < hi && lo < b.len && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 13u8)) decreases (hi - lo) {
+    lo = lo + 1u64
+  }
+  while (hi > lo && hi <= b.len && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 13u8)) decreases (hi - lo) {
+    hi = hi - 1u64
+  }
+  protoCopyRange(b, lo, hi)
+}
+
+// Decode the ASCII payload of a gRPC-Web 0x80 trailer frame into GrpcStatus + GrpcMetadata.
+fun decodeGrpcWebTrailers(payload: &Bytes): Result<GrpcWebTrailers, String> {
+  var hasStatus = false
+  var statusCode = GRPC_OK
+  var statusMsg = ""
+  var meta = emptyMetadata()
+
+  var lineStart = 0u64
+  var i = 0u64
+  while (i <= payload.len) decreases (payload.len + 1u64 - i) {
+    val atEnd = i == payload.len
+    val isNl = !atEnd && payload[i] == 10u8
+    if (atEnd || isNl) {
+      var lineEnd = i
+      if (lineEnd > lineStart && payload[lineEnd - 1u64] == 13u8) {
+        lineEnd = lineEnd - 1u64
+      }
+      if (lineEnd > lineStart) {
+        // Find ':' separator
+        var colon = lineEnd
+        var j = lineStart
+        while (j < lineEnd) decreases (lineEnd - j) {
+          if (payload[j] == 58u8) {
+            colon = j
+            break
+          }
+          j = j + 1u64
+        }
+        if (colon < lineEnd) {
+          val kRaw = trimAsciiBytes(payload, lineStart, colon)
+          val vRaw = trimAsciiBytes(payload, colon + 1u64, lineEnd)
+          val key = asciiLower(fromUtf8Lossy(kRaw))
+          val valStr = fromUtf8Lossy(vRaw)
+          if (key == "grpc-status") {
+            val pr = parseU64(valStr, 10u32)
+            when (pr) {
+              is Ok -> {
+                if (pr.value > 255u64) { return Err("grpc-status out of range: $valStr") }
+                statusCode = pr.value.truncU32()
+                hasStatus = true
+              }
+              is Err -> return Err("invalid grpc-status integer: $valStr")
+            }
+          } else if (key == "grpc-message") {
+            statusMsg = grpcPercentDecode(valStr)
+          } else if (key.utf8.len > 0u64) {
+            meta.insert(key, valStr)
+          }
+        }
+      }
+      lineStart = i + 1u64
+    }
+    i = i + 1u64
+  }
+
+  if (!hasStatus) {
+    return Err("missing grpc-status in gRPC-Web trailer frame")
+  }
+  Ok(GrpcWebTrailers(GrpcStatus(statusCode, statusMsg), meta))
+}
+
+@derive(Eq)
+data GrpcWebDecodedBody(
+  val payload: Bytes,
+  val hasMessage: Bool,
+  val hasTrailers: Bool,
+  val status: GrpcStatus,
+  val trailers: GrpcMetadata
+)
+
+// Decode a full binary gRPC-Web body consisting of 0+ message frames and an optional 0x80 trailer frame.
+fun decodeGrpcWebBody(body: &Bytes): Result<GrpcWebDecodedBody, String> {
+  var pos = 0u64
+  var msgPayload = Bytes()
+  var hasMsg = false
+  var hasTrailers = false
+  var status = grpcOk()
+  var trailers = emptyMetadata()
+
+  while (pos < body.len) decreases (body.len - pos) {
+    val dec = tryDecodeGrpcFrame(body, pos)
+    when (dec) {
+      is GrpcFrameDecode.Incomplete -> return Err("truncated gRPC-Web frame in body")
+      is GrpcFrameDecode.Error -> return Err(dec.reason.share())
+      is GrpcFrameDecode.Frame -> {
+        val f = dec.frame.share()
+        pos = dec.nextPos
+        if (f.isTrailer) {
+          val tr = decodeGrpcWebTrailers(f.payload)?
+          status = tr.status.clone()
+          trailers = tr.metadata.clone()
+          hasTrailers = true
+        } else {
+          if (f.compressed) {
+            return Err("compressed gRPC-Web messages are not enabled without a compressor")
+          }
+          msgPayload = f.payload.share()
+          hasMsg = true
+        }
+      }
+    }
+  }
+  Ok(GrpcWebDecodedBody(msgPayload, hasMsg, hasTrailers, status, trailers))
+}
+
+// ---- gRPC-Web Text (application/grpc-web-text) Base64 codec -------------------------------
+
+// Encode binary gRPC-Web frames into `application/grpc-web-text` (standard base64).
+fun encodeGrpcWebText(binaryFrames: &Bytes): Bytes =
+  base64Encode(binaryFrames).utf8
+
+// Decode `application/grpc-web-text` base64 payload into binary gRPC-Web frames.
+// Supports both a single base64 block and concatenated base64 chunks (where `=` padding
+// appears between independently encoded message and trailer frames, as emitted by tonic-web/Envoy).
+fun decodeGrpcWebText(textBody: &Bytes): Result<Bytes, String> {
+  // Strip optional ASCII whitespace (CR/LF/space/tab)
+  var clean = Bytes.withCapacity(textBody.len)
+  for (i in 0u64 until textBody.len) {
+    val c = textBody[i]
+    if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) {
+      clean.push(c)
+    }
+  }
+  if (clean.len == 0u64) {
+    return Ok(Bytes())
+  }
+  var out = Bytes.withCapacity(clean.len)
+  var start = 0u64
+  var i = 0u64
+  while (i < clean.len) decreases (clean.len - i) {
+    if (clean[i] == 61u8) { // '=' ends a padded base64 chunk
+      var end = i + 1u64
+      if (end < clean.len && clean[end] == 61u8) {
+        end = end + 1u64
+      }
+      val chunk = protoCopyRange(clean, start, end)
+      val dec = base64Decode(chunk)
+      if (dec == null) { return Err("invalid base64 chunk in application/grpc-web-text body") }
+      out.append(dec)
+      start = end
+      i = end
+    } else {
+      i = i + 1u64
+    }
+  }
+  if (start < clean.len) {
+    val tail = protoCopyRange(clean, start, clean.len)
+    val dec = base64Decode(tail)
+    if (dec == null) { return Err("invalid base64 in application/grpc-web-text body") }
+    out.append(dec)
+  }
+  Ok(out)
+}
+
+// ---- HTTP/2 Binary Frame Codec (RFC 9113) -------------------------------------------------
+
+const H2_DATA: U8 = 0x00u8
+const H2_HEADERS: U8 = 0x01u8
+const H2_PRIORITY: U8 = 0x02u8
+const H2_RST_STREAM: U8 = 0x03u8
+const H2_SETTINGS: U8 = 0x04u8
+const H2_PUSH_PROMISE: U8 = 0x05u8
+const H2_PING: U8 = 0x06u8
+const H2_GOAWAY: U8 = 0x07u8
+const H2_WINDOW_UPDATE: U8 = 0x08u8
+const H2_CONTINUATION: U8 = 0x09u8
+
+const H2_FLAG_END_STREAM: U8 = 0x01u8
+const H2_FLAG_ACK: U8 = 0x01u8
+const H2_FLAG_END_HEADERS: U8 = 0x04u8
+const H2_FLAG_PADDED: U8 = 0x08u8
+const H2_FLAG_PRIORITY: U8 = 0x20u8
+
+// Standard 24-byte HTTP/2 connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+fun h2ClientPreface(): Bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+@derive(Eq)
+data H2Frame(
+  val frameType: U8,
+  val flags: U8,
+  val streamId: U32,
+  val payload: Bytes
+)
+
+@derive(Eq)
+enum H2DecodeResult {
+  Incomplete,
+  Frame(val frame: H2Frame, val nextPos: U64),
+  Error(val reason: String)
+}
+
+// Encode an HTTP/2 binary frame: 9-byte header + payload.
+// Masks the reserved R bit (bit 31) of streamId per RFC 9113 Section 4.1.
+fun encodeH2Frame(frame: &H2Frame): Result<Bytes, String> {
+  if (frame.payload.len > 0xffffffu64) {
+    return Err("HTTP/2 frame payload exceeds 24-bit max length")
+  }
+  var out = Bytes.withCapacity(9u64 + frame.payload.len)
+  grpcPushBe24(out, frame.payload.len.truncU32())
+  out.push(frame.frameType)
+  out.push(frame.flags)
+  grpcPushBe32(out, frame.streamId & 0x7fffffffu32)
+  out.append(frame.payload)
+  Ok(out)
+}
+
+// Streaming decoder for an HTTP/2 binary frame starting at `pos`.
+fun tryDecodeH2Frame(buf: &Bytes, pos: U64): H2DecodeResult {
+  if (pos + 9u64 > buf.len) {
+    return H2DecodeResult.Incomplete
+  }
+  val bodyLen = grpcReadBe24(buf, pos).toU64()
+  val frameType = buf[pos + 3u64]
+  val flags = buf[pos + 4u64]
+  val streamId = grpcReadBe32(buf, pos + 5u64) & 0x7fffffffu32
+  if (bodyLen > buf.len - (pos + 9u64)) {
+    return H2DecodeResult.Incomplete
+  }
+  val payload = protoCopyRange(buf, pos + 9u64, pos + 9u64 + bodyLen)
+  H2DecodeResult.Frame(H2Frame(frameType, flags, streamId, payload), pos + 9u64 + bodyLen)
+}
+
+// ---- HTTP/2 Frame Builders ----------------------------------------------------------------
+
+fun h2DataFrame(streamId: U32, payload: &Bytes, endStream: Bool): H2Frame =
+  H2Frame(H2_DATA, if (endStream) { H2_FLAG_END_STREAM } else { 0u8 }, streamId & 0x7fffffffu32, protoCopyRange(payload, 0u64, payload.len))
+
+fun h2HeadersFrame(streamId: U32, headerBlock: &Bytes, endStream: Bool, endHeaders: Bool): H2Frame {
+  val f1 = if (endStream) { H2_FLAG_END_STREAM } else { 0u8 }
+  val f2 = if (endHeaders) { H2_FLAG_END_HEADERS } else { 0u8 }
+  H2Frame(H2_HEADERS, f1 | f2, streamId & 0x7fffffffu32, protoCopyRange(headerBlock, 0u64, headerBlock.len))
+}
+
+@derive(Eq)
+data H2Setting(val id: U16, val value: U32)
+
+fun h2SettingsFrame(settings: &Buf<H2Setting>): H2Frame {
+  var payload = Bytes.withCapacity(settings.len * 6u64)
+  for (i in 0u64 until settings.len) {
+    grpcPushBe16(payload, settings[i].id)
+    grpcPushBe32(payload, settings[i].value)
+  }
+  H2Frame(H2_SETTINGS, 0u8, 0u32, payload)
+}
+
+fun h2SettingsAck(): H2Frame = H2Frame(H2_SETTINGS, H2_FLAG_ACK, 0u32, Bytes())
+
+fun h2PingFrame(opaque8: &Bytes, isAck: Bool): Result<H2Frame, String> {
+  if (opaque8.len != 8u64) { return Err("HTTP/2 PING payload must be exactly 8 bytes") }
+  Ok(H2Frame(H2_PING, if (isAck) { H2_FLAG_ACK } else { 0u8 }, 0u32, protoCopyRange(opaque8, 0u64, opaque8.len)))
+}
+
+fun h2WindowUpdateFrame(streamId: U32, increment: U32): Result<H2Frame, String> {
+  val inc = increment & 0x7fffffffu32
+  if (inc == 0u32) { return Err("HTTP/2 WINDOW_UPDATE increment must be > 0") }
+  var payload = Bytes.withCapacity(4u64)
+  grpcPushBe32(payload, inc)
+  Ok(H2Frame(H2_WINDOW_UPDATE, 0u8, streamId & 0x7fffffffu32, payload))
+}
+
+fun h2RstStreamFrame(streamId: U32, errorCode: U32): H2Frame {
+  var payload = Bytes.withCapacity(4u64)
+  grpcPushBe32(payload, errorCode)
+  H2Frame(H2_RST_STREAM, 0u8, streamId & 0x7fffffffu32, payload)
+}
+
+fun h2GoawayFrame(lastStreamId: U32, errorCode: U32, debugInfo: &Bytes): H2Frame {
+  var payload = Bytes.withCapacity(8u64 + debugInfo.len)
+  grpcPushBe32(payload, lastStreamId & 0x7fffffffu32)
+  grpcPushBe32(payload, errorCode)
+  payload.append(debugInfo)
+  H2Frame(H2_GOAWAY, 0u8, 0u32, payload)
+}

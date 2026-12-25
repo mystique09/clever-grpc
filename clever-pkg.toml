@@ -1,0 +1,6 @@
+[registry]
+name = "@mystique09/clever-grpc"
+version = "0.1.0"
+description = "Pure CleverLang Protocol Buffers v3 wire codec, gRPC / gRPC-Web client & server (tonic-web compatible), and HTTP/2 binary framing over TCP and TLS 1.3"
+license = "MIT"
+repository = "https://github.com/mystique09/clever-grpc"

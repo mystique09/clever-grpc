@@ -1,0 +1,426 @@
+package clever_grpc
+
+import std.strings.{fromUtf8Lossy, parseU64}
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Unified gRPC transport over `Net`:
+// - URL parser `parseGrpcUrl` for `http://` and `https://`
+// - Plain TCP (`http://`) and TLS 1.3 (`https://` via `tls13`, 0 unsafe, 0 extern)
+
+private const GRPC_TLS_ERR: U64 = 18446744073709551360u64
+private const GRPC_TLS_IN_BUF: U64 = 65536u64
+private const GRPC_TLS_OUT_BUF: U64 = 20480u64
+private const GRPC_RX_CHUNK: U64 = 16384u64
+
+@derive(Eq)
+data GrpcUrl(
+  val isTls: Bool,
+  val host: String,
+  val port: U64,
+  val basePath: String
+)
+
+fun GrpcUrl.clone(&this): GrpcUrl =
+  GrpcUrl(this.isTls, this.host.share(), this.port, this.basePath.share())
+
+private fun bytesHasPrefix(b: &Bytes, prefix: &Bytes): Bool {
+  if (b.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (b[i] != prefix[i]) { return false }
+  }
+  true
+}
+
+private fun findByteRange(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  to
+}
+
+// Parse an `http://` or `https://` endpoint URL for gRPC / gRPC-Web.
+fun parseGrpcUrl(url: &String): Result<GrpcUrl, String> {
+  val b = url.utf8
+  var isTls = false
+  var pos = 0u64
+  if (bytesHasPrefix(b, b"https://")) {
+    isTls = true
+    pos = 8u64
+  } else if (bytesHasPrefix(b, b"http://")) {
+    isTls = false
+    pos = 7u64
+  } else {
+    return Err("gRPC URL must start with http:// or https://")
+  }
+
+  val defaultPort = if (isTls) { 443u64 } else { 80u64 }
+  val pathStart = findByteRange(b, pos, b.len, 47u8) // '/'
+  val authEnd = pathStart
+  if (pos >= authEnd) {
+    return Err("gRPC URL missing host")
+  }
+
+  var host = ""
+  var port = defaultPort
+
+  if (b[pos] == 91u8) { // IPv6 literal [::1]:port
+    val closeB = findByteRange(b, pos + 1u64, authEnd, 93u8)
+    if (closeB >= authEnd) { return Err("unterminated IPv6 host bracket in gRPC URL") }
+    host = fromUtf8Lossy(protoCopyRange(b, pos + 1u64, closeB))
+    if (closeB + 1u64 < authEnd) {
+      if (b[closeB + 1u64] != 58u8) { return Err("unexpected character after IPv6 host in gRPC URL") }
+      val portStr = fromUtf8Lossy(protoCopyRange(b, closeB + 2u64, authEnd))
+      val pr = parseU64(portStr, 10u32)
+      val p = when (pr) {
+        is Ok -> pr.value
+        is Err -> return Err("invalid port in gRPC URL: $portStr")
+      }
+      if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+      port = p
+    }
+  } else {
+    val colon = findByteRange(b, pos, authEnd, 58u8)
+    host = fromUtf8Lossy(protoCopyRange(b, pos, colon))
+    if (colon < authEnd) {
+      val portRaw = protoCopyRange(b, colon + 1u64, authEnd)
+      if (portRaw.len > 0u64) {
+        val portStr = fromUtf8Lossy(portRaw)
+        val pr = parseU64(portStr, 10u32)
+        val p = when (pr) {
+          is Ok -> pr.value
+          is Err -> return Err("invalid port in gRPC URL: $portStr")
+        }
+        if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+        port = p
+      }
+    }
+  }
+
+  if (host.utf8.len == 0u64) {
+    return Err("empty host in gRPC URL")
+  }
+
+  // Normalize basePath (strip trailing slash so we cleanly join "/service/method")
+  var basePath = ""
+  if (pathStart < b.len) {
+    var end = b.len
+    while (end > pathStart && b[end - 1u64] == 47u8) decreases (end - pathStart) {
+      end = end - 1u64
+    }
+    if (end > pathStart) {
+      basePath = fromUtf8Lossy(protoCopyRange(b, pathStart, end))
+    }
+  }
+
+  Ok(GrpcUrl(isTls, host, port, basePath))
+}
+
+// ---- GrpcStream over Net (TCP + TLS 1.3) --------------------------------------------------
+
+data GrpcStream(
+  val h: U64,
+  val isTls: Bool,
+  val st: Bytes,
+  val wk: Bytes,
+  val ks: Array<Secret<U8>, 3072>,
+  val tlsIn: Bytes,
+  val tlsInPos: U64,
+  val tlsInLen: U64,
+  val tlsOut: Bytes,
+  val rxBuf: Bytes,
+  val rxPos: U64,
+  val err: String
+)
+
+fun grpcStreamClosed(): GrpcStream =
+  GrpcStream(
+    0u64,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    "closed"
+  )
+
+fun grpcStreamFromSocket(h: U64): GrpcStream =
+  GrpcStream(
+    h,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    ""
+  )
+
+fun GrpcStream.isOpen(&this): Bool = this.h != 0u64 && this.err.utf8.len == 0u64
+
+fun grpcSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+private fun grpcTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= GRPC_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!grpcSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private fun grpcTlsHandshakeOnSocket(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<GrpcStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(GRPC_TLS_OUT_BUF)
+  var inb = Bytes.zeros(GRPC_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!grpcTlsDrain(net, c, st, wk, out)) {
+    return Err("TLS 1.3 failed sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= GRPC_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      grpcTlsDrain(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(GrpcStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain) {
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= GRPC_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during handshake") }
+    pos = pos + used
+    if (!grpcTlsDrain(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a TCP or TLS 1.3 stream to a parsed GrpcUrl.
+fun grpcStreamOpen(
+  net: &mut Net,
+  rng: &mut Rng,
+  endpoint: &GrpcUrl,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<GrpcStream, String> {
+  val c = net.connectTimeout(endpoint.host.utf8, endpoint.port, timeoutMs)
+  if (c == 0u64) {
+    return Err("cannot connect to ${endpoint.host}:${endpoint.port}")
+  }
+  net.setNoDelay(c, 1u64)
+
+  if (!endpoint.isTls) {
+    return Ok(grpcStreamFromSocket(c))
+  }
+
+  if (caAnchors.len == 0u64) {
+    net.close(c)
+    return Err("https:// endpoint requires TLS 1.3 CA trust anchors")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until caAnchors.len) {
+    val sock = if (i == 0u64) {
+      c
+    } else {
+      val c2 = net.connectTimeout(endpoint.host.utf8, endpoint.port, timeoutMs)
+      if (c2 == 0u64) { return Err("cannot reconnect to ${endpoint.host}:${endpoint.port}") }
+      net.setNoDelay(c2, 1u64)
+      c2
+    }
+    val anchor = caAnchors[i].share()
+    val hs = grpcTlsHandshakeOnSocket(net, rng, sock, endpoint.host.utf8, anchor, nowSecs, timeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(sock)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes over plain TCP or TLS 1.3.
+fun GrpcStream.writeAll(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val ok = grpcSendAllRaw(net, this.h, payload)
+    if (!ok) {
+      this = this.copy(err = "write failed on TCP socket")
+      return Err("write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= GRPC_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!grpcTlsDrain(net, this.h, st, wk, out)) { why = "TLS 1.3 socket send failed"; break }
+  }
+  this = GrpcStream(this.h, true, st, wk, ks, inb, this.tlsInPos, this.tlsInLen, out, rx, this.rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+// Receive up to `buf.len` plaintext bytes from the stream.
+fun grpcStreamRecvChunk(s0: &mut GrpcStream, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvTimeout(s0.h, buf, timeoutMs)
+    if (n == netAgain) { return Err("read timed out after ${timeoutMs}ms") }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "socket recv failed")
+      return Err("socket recv failed")
+    }
+    if (n == 0u64) {
+      return Ok(0u64)
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= GRPC_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= GRPC_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { res = 0u64; break }
+    if (pos >= len) {
+      val n = net.recvTimeout(h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 read timed out"; break }
+      if (n == 0u64) { res = 0u64; break }
+      if (n == fsFail) { why = "TLS 1.3 socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= GRPC_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!grpcTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = GrpcStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read more plaintext bytes into `rxBuf`. Returns number of new bytes read (0 on EOF).
+fun GrpcStream.readIntoRx(&mut this, net: &mut Net, timeoutMs: U64): Result<U64, String> {
+  var tmp = Bytes.zeros(GRPC_RX_CHUNK)
+  val n = grpcStreamRecvChunk(this, net, tmp, timeoutMs)?
+  if (n == 0u64) { return Ok(0u64) }
+  var rx = this.rxBuf.share()
+  var pos = this.rxPos
+  this = this.copy(rxBuf = Bytes())
+  if (pos > 0u64 && pos >= rx.len) {
+    rx = Bytes()
+    pos = 0u64
+  } else if (pos > 0u64) {
+    rx = protoCopyRange(rx, pos, rx.len)
+    pos = 0u64
+  }
+  rx.append(tmp.sub(0u64, n))
+  this = this.copy(rxBuf = rx, rxPos = pos)
+  Ok(n)
+}
+
+// Gracefully close the transport (TLS close_notify + TCP close).
+fun GrpcStream.close(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    var ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) {
+      grpcTlsDrain(net, this.h, st, wk, out)
+    }
+  }
+  net.close(this.h)
+  this = grpcStreamClosed()
+}

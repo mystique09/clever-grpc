@@ -1,0 +1,352 @@
+import clever_grpc.*
+
+// End-to-end gRPC-Web loopback client <-> server integration test for clever-grpc.
+//
+// Exercises:
+//   1. Binary gRPC-Web unary RPC (`application/grpc-web+proto`) with rich Protobuf v3
+//      nested messages, custom ASCII metadata, and `-bin` binary metadata roundtrip
+//   2. Text gRPC-Web unary RPC (`application/grpc-web-text`) with base64 framing
+//   3. gRPC error status code & percent-encoded `grpc-message` propagation
+//   4. CORS preflight HTTP `OPTIONS` handling (`tonic-web` / browser compatible)
+
+private fun fail(out: &mut Out, msg: &String): U64 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u64
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+// Encode a sample EchoRequest Protobuf v3 message:
+//   field 1 (string): name
+//   field 2 (sint32): delta
+//   field 3 (double): score
+//   field 4 (packed varints): ids
+private fun encodeEchoReq(name: &String, delta: I32, score: F64, ids: &Buf<U64>): Bytes {
+  var w = protoWriter()
+  w.writeString(1u32, name)
+  w.writeSint32(2u32, delta)
+  w.writeDouble(3u32, score)
+  w.writePackedVarints(4u32, ids)
+  w.finish()
+}
+
+data EchoReply(
+  val greeting: String,
+  val adjusted: I32,
+  val doubled: F64,
+  val sumIds: U64
+)
+
+private fun handleServerRequest(net: &mut Net, req: &GrpcWebRequest): Result<Bool, String> {
+  if (req.httpMethod == "OPTIONS") {
+    return grpcWebHandleOptions(net, req)
+  }
+
+  if (req.service != "demo.Greeter") {
+    val st = GrpcStatus(GRPC_UNIMPLEMENTED, "unknown service: ${req.service}")
+    return grpcWebSendError(net, req, st, emptyMetadata())
+  }
+
+  if (req.method == "FailAuth") {
+    var tr = emptyMetadata()
+    tr.insert("x-reason", "expired")
+    val st = GrpcStatus(GRPC_PERMISSION_DENIED, "token expired: 50% quota\nretry later")
+    return grpcWebSendError(net, req, st, tr)
+  }
+
+  if (req.method == "Echo") {
+    // Decode Protobuf EchoRequest
+    var r = protoReader(req.payload)
+    var name = ""
+    var delta = 0i32
+    var score: F64 = 0.0
+    var sumIds = 0u64
+    for (step in 0u64 until 32u64) {
+      val nxt = r.nextField()
+      when (nxt) {
+        is ProtoFieldResult.End -> break
+        is ProtoFieldResult.Error -> return grpcWebSendError(
+          net,
+          req,
+          GrpcStatus(GRPC_INVALID_ARGUMENT, nxt.reason.share()),
+          emptyMetadata()
+        )
+        is ProtoFieldResult.Field -> {
+          val f = nxt.field.share()
+          if (f.fieldNum == 1u32) {
+            val s = f.asString()
+            when (s) { is Ok -> name = s.value.share(); is Err -> {} }
+          } else if (f.fieldNum == 2u32) {
+            val v = f.asSint32()
+            when (v) { is Ok -> delta = v.value; is Err -> {} }
+          } else if (f.fieldNum == 3u32) {
+            val v = f.asDouble()
+            when (v) { is Ok -> score = v.value; is Err -> {} }
+          } else if (f.fieldNum == 4u32) {
+            val pv = f.asPackedVarints()
+            when (pv) {
+              is Ok -> {
+                for (i in 0u64 until pv.value.len) {
+                  sumIds = sumIds + pv.value[i]
+                }
+              }
+              is Err -> {}
+            }
+          }
+        }
+      }
+    }
+
+    val reqId = req.metadata.get("x-request-id") ?: "none"
+    val binMetaRes = req.metadata.getBin("x-client-tag-bin")
+    val hasTag = when (binMetaRes) {
+      is Ok -> {
+        val v = binMetaRes.value.share()
+        v != null && v == b"\xca\xfe\xba\xbe"
+      }
+      is Err -> false
+    }
+
+    var replyWriter = protoWriter()
+    val tagSuffix = if (hasTag) { "[bin-ok]" } else { "[no-bin]" }
+    replyWriter.writeString(1u32, "Hello $name ($reqId)$tagSuffix")
+    replyWriter.writeSint32(2u32, delta + 10i32)
+    replyWriter.writeDouble(3u32, score * 2.0)
+    replyWriter.writeUInt64(4u32, sumIds)
+    val replyBytes = replyWriter.finish()
+
+    var respHeaders = emptyMetadata()
+    respHeaders.insert("x-server-engine", "clever-grpc")
+    var respTrailers = emptyMetadata()
+    respTrailers.insert("x-handled-method", req.method)
+    respTrailers.insertBin("x-server-sig-bin", b"\x01\x02\x03\x04")
+    return grpcWebSendResponse(net, req, replyBytes, respHeaders, respTrailers)
+  }
+
+  val st = GrpcStatus(GRPC_NOT_FOUND, "method not found: ${req.method}")
+  grpcWebSendError(net, req, st, emptyMetadata())
+}
+
+private fun decodeEchoReply(payload: &Bytes): Result<EchoReply, String> {
+  var r = protoReader(payload)
+  var greeting = ""
+  var adjusted = 0i32
+  var doubled: F64 = 0.0
+  var sumIds = 0u64
+  for (step in 0u64 until 32u64) {
+    val nxt = r.nextField()
+    when (nxt) {
+      is ProtoFieldResult.End -> break
+      is ProtoFieldResult.Error -> return Err(nxt.reason.share())
+      is ProtoFieldResult.Field -> {
+        val f = nxt.field.share()
+        if (f.fieldNum == 1u32) {
+          val v = f.asString()?
+          greeting = v
+        } else if (f.fieldNum == 2u32) {
+          val v = f.asSint32()?
+          adjusted = v
+        } else if (f.fieldNum == 3u32) {
+          val v = f.asDouble()?
+          doubled = v
+        } else if (f.fieldNum == 4u32) {
+          val v = f.asUInt64()?
+          sumIds = v
+        }
+      }
+    }
+  }
+  Ok(EchoReply(greeting, adjusted, doubled, sumIds))
+}
+
+private fun runSingleProcessLoopback(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
+  // 1. Start gRPC-Web server on loopback ephemeral port
+  val srvRes = grpcWebListen(net, "127.0.0.1", 0u64)
+  var srv = when (srvRes) {
+    is Ok -> srvRes.value
+    is Err -> return fail(out, "grpcWebListen failed: ${srvRes.error}")
+  }
+  val port = srv.port
+  pass(out, "GrpcWebServer listening on 127.0.0.1:$port")
+
+  // 2. Connect GrpcWebClient over loopback TCP
+  val url = "http://127.0.0.1:$port"
+  val cliRes = grpcWebConnect(net, rng, url)
+  var cli = when (cliRes) {
+    is Ok -> cliRes.value.share()
+    is Err -> { srv.close(net); return fail(out, "grpcWebConnect failed: ${cliRes.error.format()}") }
+  }
+  pass(out, "GrpcWebClient connected to $url")
+
+  // 3. Test 1: Binary Protobuf unary call with ASCII & -bin metadata
+  var ids = Buf<U64>()
+  ids.push(10u64)
+  ids.push(20u64)
+  ids.push(30u64)
+  val reqPayload = encodeEchoReq("Clever", -5i32, 21.25, ids)
+  var reqMeta = emptyMetadata()
+  reqMeta.insert("x-request-id", "req-001")
+  reqMeta.insertBin("x-client-tag-bin", b"\xca\xfe\xba\xbe")
+
+  val s1 = cli.sendUnaryRequest(net, "demo.Greeter", "Echo", reqPayload, reqMeta)
+  when (s1) {
+    is Ok -> {}
+    is Err -> { cli.close(net); srv.close(net); return fail(out, "sendUnaryRequest failed: ${s1.error.format()}") }
+  }
+
+  val acc1 = grpcWebAcceptRequest(net, srv)
+  val srvReq1 = when (acc1) {
+    is Ok -> acc1.value.share()
+    is Err -> { cli.close(net); srv.close(net); return fail(out, "grpcWebAcceptRequest failed: ${acc1.error}") }
+  }
+  val serverConn = srvReq1.conn
+  val h1 = handleServerRequest(net, srvReq1)
+  when (h1) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server handle 1 failed: ${h1.error}") }
+  }
+
+  val r1 = cli.recvUnaryResponse(net)
+  val resp1 = when (r1) {
+    is Ok -> r1.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "recvUnaryResponse 1 failed: ${r1.error.format()}") }
+  }
+  val dec1Res = decodeEchoReply(resp1.payload)
+  val dec1 = when (dec1Res) {
+    is Ok -> dec1Res.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "decodeEchoReply 1 failed: ${dec1Res.error}") }
+  }
+  val sigRes = resp1.trailers.getBin("x-server-sig-bin")
+  val sigOk = when (sigRes) {
+    is Ok -> { val v = sigRes.value.share(); v != null && v == b"\x01\x02\x03\x04" }
+    is Err -> false
+  }
+  val engineHdr = resp1.headers.get("x-server-engine") ?: ""
+  val handledTr = resp1.trailers.get("x-handled-method") ?: ""
+  if (dec1.greeting != "Hello Clever (req-001)[bin-ok]" ||
+    dec1.adjusted != 5i32 ||
+    dec1.doubled.toBits() != (42.5f64).toBits() ||
+    dec1.sumIds != 60u64 ||
+    engineHdr != "clever-grpc" ||
+    handledTr != "Echo" ||
+    !sigOk) {
+    net.close(serverConn); cli.close(net); srv.close(net)
+    return fail(out, "binary unary call reply mismatch: greeting=${dec1.greeting}")
+  }
+  pass(out, "Binary gRPC-Web unary call (Protobuf + ASCII & -bin metadata)")
+
+  // 4. Test 2: Text gRPC-Web (`application/grpc-web-text`) unary call over same keep-alive connection
+  val s2 = cli.sendUnaryTextRequest(net, "demo.Greeter", "Echo", reqPayload, reqMeta)
+  when (s2) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "sendUnaryTextRequest failed: ${s2.error.format()}") }
+  }
+  val rd2 = grpcWebReadRequestOnConn(net, serverConn, srv.timeoutMs)
+  val srvReq2 = when (rd2) {
+    is Ok -> rd2.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server read 2 failed: ${rd2.error}") }
+  }
+  if (!srvReq2.isText) {
+    net.close(serverConn); cli.close(net); srv.close(net)
+    return fail(out, "server did not detect application/grpc-web-text")
+  }
+  val h2 = handleServerRequest(net, srvReq2)
+  when (h2) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server handle 2 failed: ${h2.error}") }
+  }
+  val r2 = cli.recvUnaryResponse(net)
+  val resp2 = when (r2) {
+    is Ok -> r2.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "recvUnaryResponse 2 failed: ${r2.error.format()}") }
+  }
+  val dec2Res = decodeEchoReply(resp2.payload)
+  val dec2 = when (dec2Res) {
+    is Ok -> dec2Res.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "decodeEchoReply 2 failed: ${dec2Res.error}") }
+  }
+  if (dec2.greeting != "Hello Clever (req-001)[bin-ok]" || dec2.sumIds != 60u64) {
+    net.close(serverConn); cli.close(net); srv.close(net)
+    return fail(out, "text gRPC-Web reply mismatch")
+  }
+  pass(out, "Text gRPC-Web unary call (application/grpc-web-text base64)")
+
+  // 5. Test 3: gRPC error status code + percent-encoded grpc-message propagation
+  val s3 = cli.sendUnaryRequest(net, "demo.Greeter", "FailAuth", Bytes(), emptyMetadata())
+  when (s3) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "sendUnaryRequest 3 failed: ${s3.error.format()}") }
+  }
+  val rd3 = grpcWebReadRequestOnConn(net, serverConn, srv.timeoutMs)
+  val srvReq3 = when (rd3) {
+    is Ok -> rd3.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server read 3 failed: ${rd3.error}") }
+  }
+  val h3 = handleServerRequest(net, srvReq3)
+  when (h3) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server handle 3 failed: ${h3.error}") }
+  }
+  val r3 = cli.recvUnaryResponse(net)
+  when (r3) {
+    is Ok -> {
+      net.close(serverConn); cli.close(net); srv.close(net)
+      return fail(out, "expected GRPC_PERMISSION_DENIED error, got Ok")
+    }
+    is Err -> {
+      if (r3.error.code != GRPC_PERMISSION_DENIED ||
+        r3.error.message != "token expired: 50% quota\nretry later") {
+        net.close(serverConn); cli.close(net); srv.close(net)
+        return fail(out, "unexpected gRPC error: ${r3.error.format()}")
+      }
+    }
+  }
+  pass(out, "gRPC error status propagation (GRPC_PERMISSION_DENIED + percent-decoded message)")
+
+  // 6. Test 4: CORS preflight OPTIONS handling
+  val s4 = cli.sendOptionsPreflight(net, "demo.Greeter", "Echo", "https://browser.example")
+  when (s4) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "sendOptionsPreflight failed: ${s4.error.format()}") }
+  }
+  val rd4 = grpcWebReadRequestOnConn(net, serverConn, srv.timeoutMs)
+  val srvReq4 = when (rd4) {
+    is Ok -> rd4.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server read 4 failed: ${rd4.error}") }
+  }
+  val h4 = handleServerRequest(net, srvReq4)
+  when (h4) {
+    is Ok -> {}
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "server handle 4 failed: ${h4.error}") }
+  }
+  val r4 = cli.recvRawHttp(net)
+  val http4 = when (r4) {
+    is Ok -> r4.value.share()
+    is Err -> { net.close(serverConn); cli.close(net); srv.close(net); return fail(out, "recvRawHttp 4 failed: ${r4.error.format()}") }
+  }
+  val acao = http4.headers.get("access-control-allow-origin") ?: ""
+  if (http4.statusCode != 204u32 || acao != "*") {
+    net.close(serverConn); cli.close(net); srv.close(net)
+    return fail(out, "CORS preflight mismatch: status=${http4.statusCode}")
+  }
+  pass(out, "CORS preflight OPTIONS (204 No Content + Access-Control headers)")
+
+  net.close(serverConn)
+  cli.close(net)
+  srv.close(net)
+  pass(out, "ALL CLEVER-GRPC LOOPBACK TESTS PASSED")
+  0u64
+}
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  runSingleProcessLoopback(net, rng, out)
+}

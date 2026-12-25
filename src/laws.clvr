@@ -1,0 +1,527 @@
+package clever_grpc
+
+import std.base64.base64Encode
+import std.strings.fromUtf8Lossy
+
+// Comprehensive property-based and deterministic specification laws for clever_grpc.
+
+// ---- Protobuf v3 Varint laws --------------------------------------------------------------
+
+law proto_varint_roundtrip(v: U64): {
+  val enc = varintToBytes(v)
+  val dec = decodeVarint(enc, 0u64)
+  when (dec) {
+    is Ok -> dec.value.value == v && dec.value.nextPos == enc.len
+    is Err -> false
+  }
+}
+
+law proto_varint_known_vectors(): {
+  val e0 = varintToBytes(0u64)
+  val e150 = varintToBytes(150u64)
+  val e300 = varintToBytes(300u64)
+  val eMax = varintToBytes(0xffffffffffffffffu64)
+  val dMax = decodeVarint(eMax, 0u64)
+  val maxOk = when (dMax) {
+    is Ok -> dMax.value.value == 0xffffffffffffffffu64 && dMax.value.nextPos == 10u64
+    is Err -> false
+  }
+  e0 == b"\x00" &&
+    e150 == b"\x96\x01" &&
+    e300 == b"\xac\x02" &&
+    eMax.len == 10u64 &&
+    eMax[9u64] == 0x01u8 &&
+    maxOk
+}
+
+law proto_varint_overflow_and_truncation_rejected(): {
+  // 10th byte = 0x02 overflows 64 bits
+  val over10 = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02"
+  // 11 bytes with continuation bit set on 10th byte
+  val over11 = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
+  // Truncated varint (continuation bit set on final byte)
+  val trunc = b"\x80\x81"
+  val r1 = decodeVarint(over10, 0u64)
+  val r2 = decodeVarint(over11, 0u64)
+  val r3 = decodeVarint(trunc, 0u64)
+  val r4 = decodeVarint(Bytes(), 0u64)
+  val e1 = when (r1) { is Err -> true; is Ok -> false }
+  val e2 = when (r2) { is Err -> true; is Ok -> false }
+  val e3 = when (r3) { is Err -> true; is Ok -> false }
+  val e4 = when (r4) { is Err -> true; is Ok -> false }
+  e1 && e2 && e3 && e4
+}
+
+// ---- ZigZag signed integer laws -----------------------------------------------------------
+
+law proto_zigzag32_roundtrip(v: I32):
+  zigzagDecode32(zigzagEncode32(v)) == v
+
+law proto_zigzag32_vectors():
+  zigzagEncode32(0i32) == 0u32 &&
+    zigzagEncode32(-1i32) == 1u32 &&
+    zigzagEncode32(1i32) == 2u32 &&
+    zigzagEncode32(-2i32) == 3u32 &&
+    zigzagEncode32(2147483647i32) == 4294967294u32 &&
+    zigzagEncode32(-2147483648i32) == 4294967295u32
+
+law proto_zigzag64_roundtrip(v: I64):
+  zigzagDecode64(zigzagEncode64(v)) == v
+
+law proto_zigzag64_vectors():
+  zigzagEncode64(0i64) == 0u64 &&
+    zigzagEncode64(-1i64) == 1u64 &&
+    zigzagEncode64(1i64) == 2u64 &&
+    zigzagEncode64(-2i64) == 3u64
+
+// ---- Fixed32 / Fixed64 / Float / Double laws ----------------------------------------------
+
+law proto_fixed32_roundtrip(v: U32): {
+  var b = Bytes()
+  pushLe32(b, v)
+  b.len == 4u64 && readLe32(b, 0u64) == v
+}
+
+law proto_fixed64_roundtrip(v: U64): {
+  var b = Bytes()
+  pushLe64(b, v)
+  b.len == 8u64 && readLe64(b, 0u64) == v
+}
+
+law proto_float_double_bits_roundtrip(bits32: U32, bits64: U64): {
+  val f = F32.fromBits(bits32)
+  val d = F64.fromBits(bits64)
+  var b = Bytes()
+  pushFloatLe(b, f)
+  pushDoubleLe(b, d)
+  val isNan32 = (bits32 & 0x7f800000u32) == 0x7f800000u32 && (bits32 & 0x007fffffu32) != 0u32
+  val isNan64 = (bits64 & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 &&
+    (bits64 & 0x000fffffffffffffu64) != 0u64
+  val r32 = readFloatLe(b, 0u64).toBits()
+  val r64 = readDoubleLe(b, 4u64).toBits()
+  b.len == 12u64 &&
+    r32 == f.toBits() &&
+    r64 == d.toBits() &&
+    (isNan32 || r32 == bits32) &&
+    (isNan64 || r64 == bits64)
+}
+
+// ---- Full ProtoWriter -> ProtoReader nested message roundtrip -----------------------------
+
+law proto_full_nested_message_roundtrip(): {
+  // Build nested child message
+  var sub = protoWriter()
+  sub.writeString(1u32, "nested-label")
+  sub.writeSint32(2u32, -42i32)
+  val subBytes = sub.finish()
+
+  // Build packed varints
+  var packed = Buf<U64>()
+  packed.push(0u64)
+  packed.push(7u64)
+  packed.push(300u64)
+  packed.push(1000000u64)
+
+  // Build parent message exercising all Protobuf v3 wire types
+  var w = protoWriter()
+  w.writeBool(1u32, true)
+  w.writeInt32(2u32, -12345i32)
+  w.writeInt64(3u32, -9000000000000i64)
+  w.writeUInt32(4u32, 4000000000u32)
+  w.writeUInt64(5u32, 18000000000000000000u64)
+  w.writeSint32(6u32, -98765i32)
+  w.writeSint64(7u32, -1234567890123i64)
+  w.writeFixed32(8u32, 0xdeadbeefu32)
+  w.writeFixed64(9u32, 0x0102030405060708u64)
+  w.writeFloat(10u32, 3.5f32)
+  w.writeDouble(11u32, -123.75)
+  w.writeString(12u32, "hello proto3")
+  w.writeBytes(13u32, b"\x00\x01\xfe\xff")
+  w.writeMessage(14u32, subBytes)
+  w.writePackedVarints(15u32, packed)
+  val wire = w.finish()
+
+  // Decode via ProtoReader
+  var r = protoReader(wire)
+  var gotBool = false
+  var gotI32 = 0i32
+  var gotI64 = 0i64
+  var gotU32 = 0u32
+  var gotU64 = 0u64
+  var gotS32 = 0i32
+  var gotS64 = 0i64
+  var gotF32Bits = 0u32
+  var gotF64Bits = 0u64
+  var gotFlBits = 0u32
+  var gotDbBits = 0u64
+  var gotStr = ""
+  var gotBytes = Bytes()
+  var gotSubLabel = ""
+  var gotSubVal = 0i32
+  var gotPacked = Buf<U64>()
+  var ok = true
+
+  for (step in 0u64 until 64u64) {
+    val nxt = r.nextField()
+    when (nxt) {
+      is ProtoFieldResult.End -> break
+      is ProtoFieldResult.Error -> { ok = false; break }
+      is ProtoFieldResult.Field -> {
+        val f = nxt.field.share()
+        if (f.fieldNum == 1u32) {
+          val v = f.asBool()
+          when (v) { is Ok -> gotBool = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 2u32) {
+          val v = f.asInt32()
+          when (v) { is Ok -> gotI32 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 3u32) {
+          val v = f.asInt64()
+          when (v) { is Ok -> gotI64 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 4u32) {
+          val v = f.asUInt32()
+          when (v) { is Ok -> gotU32 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 5u32) {
+          val v = f.asUInt64()
+          when (v) { is Ok -> gotU64 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 6u32) {
+          val v = f.asSint32()
+          when (v) { is Ok -> gotS32 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 7u32) {
+          val v = f.asSint64()
+          when (v) { is Ok -> gotS64 = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 8u32) {
+          val v = f.asFixed32()
+          when (v) { is Ok -> gotF32Bits = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 9u32) {
+          val v = f.asFixed64()
+          when (v) { is Ok -> gotF64Bits = v.value; is Err -> ok = false }
+        } else if (f.fieldNum == 10u32) {
+          val v = f.asFloat()
+          when (v) { is Ok -> gotFlBits = v.value.toBits(); is Err -> ok = false }
+        } else if (f.fieldNum == 11u32) {
+          val v = f.asDouble()
+          when (v) { is Ok -> gotDbBits = v.value.toBits(); is Err -> ok = false }
+        } else if (f.fieldNum == 12u32) {
+          val v = f.asString()
+          when (v) { is Ok -> gotStr = v.value.share(); is Err -> ok = false }
+        } else if (f.fieldNum == 13u32) {
+          val v = f.asBytes()
+          when (v) { is Ok -> gotBytes = v.value.share(); is Err -> ok = false }
+        } else if (f.fieldNum == 14u32) {
+          val sr = f.asSubReader()
+          when (sr) {
+            is Ok -> {
+              var subR = sr.value.share()
+              for (j in 0u64 until 16u64) {
+                val sn = subR.nextField()
+                when (sn) {
+                  is ProtoFieldResult.End -> break
+                  is ProtoFieldResult.Error -> { ok = false; break }
+                  is ProtoFieldResult.Field -> {
+                    val sf = sn.field.share()
+                    if (sf.fieldNum == 1u32) {
+                      val sv = sf.asString()
+                      when (sv) { is Ok -> gotSubLabel = sv.value.share(); is Err -> ok = false }
+                    } else if (sf.fieldNum == 2u32) {
+                      val sv = sf.asSint32()
+                      when (sv) { is Ok -> gotSubVal = sv.value; is Err -> ok = false }
+                    }
+                  }
+                }
+              }
+            }
+            is Err -> ok = false
+          }
+        } else if (f.fieldNum == 15u32) {
+          val pv = f.asPackedVarints()
+          when (pv) { is Ok -> gotPacked = pv.value.share(); is Err -> ok = false }
+        }
+      }
+    }
+  }
+
+  ok &&
+    gotBool &&
+    gotI32 == -12345i32 &&
+    gotI64 == -9000000000000i64 &&
+    gotU32 == 4000000000u32 &&
+    gotU64 == 18000000000000000000u64 &&
+    gotS32 == -98765i32 &&
+    gotS64 == -1234567890123i64 &&
+    gotF32Bits == 0xdeadbeefu32 &&
+    gotF64Bits == 0x0102030405060708u64 &&
+    gotFlBits == 3.5f32.toBits() &&
+    gotDbBits == (-123.75f64).toBits() &&
+    gotStr == "hello proto3" &&
+    gotBytes == b"\x00\x01\xfe\xff" &&
+    gotSubLabel == "nested-label" &&
+    gotSubVal == -42i32 &&
+    gotPacked == packed
+}
+
+law proto_skip_unknown_wire_types(): {
+  var w = protoWriter()
+  w.writeVarint(100u32, 99999u64)
+  w.writeFixed64(101u32, 123456789u64)
+  w.writeString(102u32, "unknown-len-field")
+  w.writeFixed32(103u32, 777u32)
+  w.writeString(1u32, "final-known")
+  val wire = w.finish()
+
+  var r = protoReader(wire)
+  // Manually skip first 4 fields by decoding their tags and calling skipUnknown
+  var skipOk = true
+  for (k in 0u64 until 4u64) {
+    val tr = decodeVarint(r.buf, r.pos)
+    when (tr) {
+      is Ok -> {
+        val wt = (tr.value.value & 0x07u64).truncU8()
+        r = r.copy(pos = tr.value.nextPos)
+        val sk = r.skipUnknown(wt)
+        when (sk) {
+          is Ok -> {}
+          is Err -> skipOk = false
+        }
+      }
+      is Err -> skipOk = false
+    }
+  }
+  val last = r.nextField()
+  val lastOk = when (last) {
+    is ProtoFieldResult.Field -> {
+      val s = last.field.asString()
+      when (s) { is Ok -> last.field.fieldNum == 1u32 && s.value == "final-known"; is Err -> false }
+    }
+    else -> false
+  }
+  skipOk && lastOk && r.remaining() == 0u64
+}
+
+// ---- gRPC 5-byte frame, gRPC-Web trailers, and text base64 laws ---------------------------
+
+law grpc_frame_roundtrip(payload: Bytes, compressed: Bool): {
+  val enc = encodeGrpcFrame(payload, compressed)
+  val dec = tryDecodeGrpcFrame(enc, 0u64)
+  val okFull = when (dec) {
+    is GrpcFrameDecode.Frame ->
+      dec.nextPos == enc.len &&
+        dec.frame.compressed == compressed &&
+        !dec.frame.isTrailer &&
+        dec.frame.payload == payload
+    else -> false
+  }
+  // Truncated frame (missing final byte) must return Incomplete
+  val okTrunc = if (enc.len > 0u64) {
+    val shortBuf = protoCopyRange(enc, 0u64, enc.len - 1u64)
+    tryDecodeGrpcFrame(shortBuf, 0u64) == GrpcFrameDecode.Incomplete
+  } else {
+    true
+  }
+  okFull && okTrunc
+}
+
+law grpc_web_trailers_roundtrip(): {
+  var meta = emptyMetadata()
+  meta.insert("X-Trace-Id", "trace-99")
+  meta.insertBin("x-details-bin", b"\xde\xad\xbe\xef")
+  val st = GrpcStatus(GRPC_PERMISSION_DENIED, "denied: 50% limit\nline2")
+  val frameBytes = encodeGrpcWebTrailers(st, meta)
+
+  val decFrame = tryDecodeGrpcFrame(frameBytes, 0u64)
+  when (decFrame) {
+    is GrpcFrameDecode.Frame -> {
+      val f = decFrame.frame.share()
+      if (!f.isTrailer || decFrame.nextPos != frameBytes.len) {
+        false
+      } else {
+        val decTr = decodeGrpcWebTrailers(f.payload)
+        when (decTr) {
+          is Ok -> {
+            val tr = decTr.value.share()
+            val binRes = tr.metadata.getBin("x-details-bin")
+            val binOk = when (binRes) {
+              is Ok -> {
+                val v = binRes.value.share()
+                v != null && v == b"\xde\xad\xbe\xef"
+              }
+              is Err -> false
+            }
+            val traceVal = tr.metadata.get("x-trace-id") ?: ""
+            tr.status == st &&
+              traceVal == "trace-99" &&
+              binOk
+          }
+          is Err -> false
+        }
+      }
+    }
+    else -> false
+  }
+}
+
+law grpc_web_text_base64_roundtrip(payload: Bytes): {
+  val frame = encodeGrpcFrame(payload, false)
+  val txt = encodeGrpcWebText(frame)
+  val dec = decodeGrpcWebText(txt)
+  when (dec) {
+    is Ok -> dec.value == frame
+    is Err -> false
+  }
+}
+
+law grpc_web_text_concatenated_chunks(): {
+  // Simulates tonic-web / Envoy emitting base64(msgFrame) + base64(trailerFrame)
+  // where `=` padding appears between the two base64 segments.
+  val f1 = encodeGrpcFrame(b"hi", false) // 7 bytes -> base64 ends with "=="
+  val f2 = encodeGrpcWebTrailers(grpcOk(), emptyMetadata())
+  var combinedTxt = base64Encode(f1).utf8
+  combinedTxt.append(base64Encode(f2).utf8)
+
+  val dec = decodeGrpcWebText(combinedTxt)
+  when (dec) {
+    is Ok -> {
+      var expected = f1.share()
+      expected.append(f2)
+      dec.value == expected
+    }
+    is Err -> false
+  }
+}
+
+// ---- grpc-message percent-encoding & metadata laws ----------------------------------------
+
+law grpc_percent_encoding_roundtrip(raw: Bytes): {
+  val s = fromUtf8Lossy(raw)
+  val enc = grpcPercentEncode(s)
+  val dec = grpcPercentDecode(enc)
+  // Verify every encoded byte is printable ASCII 0x20..=0x7E
+  val eb = enc.utf8
+  var allSafe = true
+  for (i in 0u64 until eb.len) {
+    if (eb[i] < 0x20u8 || eb[i] > 0x7eu8) { allSafe = false }
+  }
+  allSafe && dec == s
+}
+
+law grpc_percent_encoding_vectors(): {
+  val msg = "bad 100% input\r\nerr"
+  val enc = grpcPercentEncode(msg)
+  enc == "bad 100%25 input%0D%0Aerr" && grpcPercentDecode(enc) == msg
+}
+
+law grpc_metadata_unpadded_bin_and_case(): {
+  var m = emptyMetadata()
+  m.insert("Authorization", "Bearer tok1")
+  m.insert("authorization", "Bearer tok2")
+  // Unpadded base64 of "hi" is "aGk" (without "=")
+  m.insert("x-raw-bin", "aGk")
+  val allAuth = m.getAll("AUTHORIZATION")
+  val rawBin = m.getBin("x-raw-bin")
+  val binOk = when (rawBin) {
+    is Ok -> {
+      val v = rawBin.value.share()
+      v != null && v == b"hi"
+    }
+    is Err -> false
+  }
+  val firstAuth = m.get("authorization") ?: ""
+  firstAuth == "Bearer tok1" &&
+    allAuth.len == 2u64 &&
+    allAuth[1u64] == "Bearer tok2" &&
+    binOk
+}
+
+law grpc_status_codes_canonical():
+  grpcStatusName(GRPC_OK) == "OK" &&
+    grpcStatusName(GRPC_NOT_FOUND) == "NOT_FOUND" &&
+    grpcStatusName(GRPC_PERMISSION_DENIED) == "PERMISSION_DENIED" &&
+    grpcStatusName(GRPC_UNAVAILABLE) == "UNAVAILABLE" &&
+    grpcStatusName(GRPC_UNAUTHENTICATED) == "UNAUTHENTICATED"
+
+// ---- HTTP/2 binary frame laws -------------------------------------------------------------
+
+law h2_client_preface_exact(): {
+  val p = h2ClientPreface()
+  p.len == 24u64 && p == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+}
+
+law h2_frame_roundtrip(frameType: U8, flags: U8, streamId: U32, payload: Bytes): {
+  val frame = H2Frame(frameType, flags, streamId, payload.share())
+  val encRes = encodeH2Frame(frame)
+  when (encRes) {
+    is Ok -> {
+      val wire = encRes.value.share()
+      val dec = tryDecodeH2Frame(wire, 0u64)
+      val expectedStream = streamId & 0x7fffffffu32
+      val okFull = when (dec) {
+        is H2DecodeResult.Frame ->
+          dec.nextPos == wire.len &&
+            dec.frame.frameType == frameType &&
+            dec.frame.flags == flags &&
+            dec.frame.streamId == expectedStream &&
+            dec.frame.payload == payload
+        else -> false
+      }
+      val shortBuf = protoCopyRange(wire, 0u64, wire.len - 1u64)
+      val okTrunc = tryDecodeH2Frame(shortBuf, 0u64) == H2DecodeResult.Incomplete
+      okFull && okTrunc
+    }
+    is Err -> false
+  }
+}
+
+law h2_frame_builders_roundtrip(): {
+  var settings = Buf<H2Setting>()
+  settings.push(H2Setting(0x03u16, 100u32)) // MAX_CONCURRENT_STREAMS = 100
+  val sf = h2SettingsFrame(settings)
+  val sa = h2SettingsAck()
+  val pfRes = h2PingFrame(b"12345678", false)
+  val wuRes = h2WindowUpdateFrame(1u32, 65535u32)
+  val rs = h2RstStreamFrame(3u32, 0x08u32)
+  val ga = h2GoawayFrame(5u32, 0u32, b"bye")
+  val df = h2DataFrame(1u32, b"abc", true)
+  val hf = h2HeadersFrame(1u32, b"\x82\x86", false, true)
+
+  val pfOk = when (pfRes) {
+    is Ok -> pfRes.value.frameType == H2_PING && pfRes.value.payload == b"12345678"
+    is Err -> false
+  }
+  val wuOk = when (wuRes) {
+    is Ok -> wuRes.value.frameType == H2_WINDOW_UPDATE && wuRes.value.streamId == 1u32 && grpcReadBe32(wuRes.value.payload, 0u64) == 65535u32
+    is Err -> false
+  }
+  sf.frameType == H2_SETTINGS && sf.payload.len == 6u64 &&
+    sa.flags == H2_FLAG_ACK && sa.payload.len == 0u64 &&
+    rs.frameType == H2_RST_STREAM && rs.streamId == 3u32 &&
+    ga.frameType == H2_GOAWAY && ga.payload.len == 11u64 &&
+    df.frameType == H2_DATA && df.flags == H2_FLAG_END_STREAM &&
+    hf.frameType == H2_HEADERS && hf.flags == H2_FLAG_END_HEADERS &&
+    pfOk && wuOk
+}
+
+// ---- URL parser laws ----------------------------------------------------------------------
+
+law grpc_url_parser_cases(): {
+  val r1 = parseGrpcUrl("http://127.0.0.1:8080")
+  val r2 = parseGrpcUrl("https://api.example.com/grpc/")
+  val r3 = parseGrpcUrl("http://[::1]:50051/v1")
+  val r4 = parseGrpcUrl("ftp://invalid.host/svc")
+
+  val ok1 = when (r1) {
+    is Ok -> !r1.value.isTls && r1.value.host == "127.0.0.1" && r1.value.port == 8080u64 && r1.value.basePath == ""
+    is Err -> false
+  }
+  val ok2 = when (r2) {
+    is Ok -> r2.value.isTls && r2.value.host == "api.example.com" && r2.value.port == 443u64 && r2.value.basePath == "/grpc"
+    is Err -> false
+  }
+  val ok3 = when (r3) {
+    is Ok -> !r3.value.isTls && r3.value.host == "::1" && r3.value.port == 50051u64 && r3.value.basePath == "/v1"
+    is Err -> false
+  }
+  val ok4 = when (r4) {
+    is Err -> true
+    is Ok -> false
+  }
+  ok1 && ok2 && ok3 && ok4
+}
