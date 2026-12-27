@@ -1,4 +1,4 @@
-# clever-grpc
+# clever-grpc (`v0.2.0`)
 
 > [!WARNING]
 > **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements custom pure-CleverLang Protobuf v3, HTTP/2, HPACK, gzip, and gRPC-Web stacks over a pure-CleverLang TLS 1.3 engine that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
@@ -9,12 +9,13 @@ Pure CleverLang **Protocol Buffers v3**, **HTTP/2 & gRPC-Web client/server**, **
 - **Plain TCP (`http://`) and TLS 1.3 (`https://`)** over CleverLang's capability-safe `Net` + sans-I/O `tls13` package.
 - **RFC 1952 gzip compression** (`grpc-encoding: gzip`) powered by the verified `gzip` package + pure RFC 1951 fixed-Huffman LZ77 / stored-block DEFLATE encoder.
 - **Full HTTP/2 (RFC 9113) + HPACK (RFC 7541)** with stream multiplexing, flow control, and all 4 gRPC streaming patterns (unary, server-streaming, client-streaming, bidirectional streaming).
-- **Verified with 36 property-based & RFC test-vector `law` tests** and live Winsock2 OS TCP loopback integration tests (`examples/loopback_test.clvr` and `examples/h2_streaming_test.clvr`).
+- **Verified with 36 custom property-based & RFC test-vector `law` tests** (`207` total with prelude/std: `177` ok, `0` failed) and live OS TCP loopback integration tests (`examples/loopback_test.clvr` and `examples/h2_streaming_test.clvr`).
 
 ## Modules
 
 | File | Description |
 | --- | --- |
+| `src/clever_grpc.clvr` | Root package header and module overview. |
 | `src/proto.clvr` | Protocol Buffers v3 wire codec: varint (with 10-byte 64-bit overflow guard), ZigZag `sint32`/`sint64`, fixed32/64, IEEE-754 `F32`/`F64`, `ProtoWriter`, and streaming `ProtoReader` (submessages, packed varints, unknown field skipping). |
 | `src/status.clvr` | Canonical gRPC status codes (`GRPC_OK = 0` .. `GRPC_UNAUTHENTICATED = 16`), `GrpcStatus`, `grpc-message` percent-encoding/decoding, and `GrpcMetadata` (ASCII & base64 `-bin` binary headers). |
 | `src/compress.clvr` | RFC 1952 gzip encoder (`grpcCompressGzip`, fixed-Huffman LZ77 + stored-block fallback + CRC-32 + ISIZE) & decoder (`grpcDecompressGzip` via `gzip`), plus `encodeGrpcFrameCompressed` and `decodeGrpcFrameDecompressed`. |
@@ -26,7 +27,9 @@ Pure CleverLang **Protocol Buffers v3**, **HTTP/2 & gRPC-Web client/server**, **
 | `src/router.clvr` | Fluent `GrpcClientBuilder` (`grpcClient(url)...`), `GrpcRouter` route dispatch table, and `GrpcServerBuilder`. |
 | `src/protoc.clvr` | Pure-CleverLang proto3 lexer, O(N) recursive-descent parser (`parseProtoFile`), and CleverLang code generator (`generateCleverProto`). |
 | `tools/clever_protoc.clvr` | CLI wrapper around `src/protoc.clvr` to generate `.clvr` Protobuf models and typed HTTP/2 + gRPC-Web service stubs from `.proto` files. |
-| `src/laws.clvr` | Property-based and RFC vector specification laws (Protobuf v3, gzip RFC 1952, HPACK RFC 7541 Appendix C, HTTP/2 RFC 9113, gRPC-Web, `GrpcRouter`, and `clever-protoc`). |
+| `src/laws.clvr` | 36 custom property-based and RFC vector specification laws (Protobuf v3, gzip RFC 1952, HPACK RFC 7541 Appendix C, HTTP/2 RFC 9113, gRPC-Web, `GrpcRouter`, and `clever-protoc`). |
+| `examples/loopback_test.clvr` | End-to-end OS TCP loopback gRPC-Web (binary/text), CORS preflight, and gRPC error status integration suite. |
+| `examples/h2_streaming_test.clvr` | End-to-end OS TCP loopback HTTP/2 multiplexed unary, server-streaming, client-streaming, and bidirectional-streaming integration suite. |
 
 ## Usage
 
@@ -145,3 +148,12 @@ clever check examples/loopback_test.clvr
 clever check examples/h2_streaming_test.clvr
 clever test src/laws.clvr --n 100
 ```
+
+### Windows / Linux Notes
+
+- **Linux / macOS**: `clever c examples/h2_streaming_test.clvr --exe -o h2_streaming_test` links directly against CleverLang's bundled POSIX `Net` runtime.
+- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, `clever run tools/clever_protoc.clvr ...`, and `clever c --caps=host` run natively on Windows; for live socket binaries on Windows, link `--caps=host` C output with a Winsock2 host harness or cross-compile for Linux via `--platform linux-x86_64`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
