@@ -152,7 +152,7 @@ clever test src/laws.clvr --n 100
 ### Windows / Linux Notes
 
 - **Linux / macOS**: `clever c examples/h2_streaming_test.clvr --exe -o h2_streaming_test` links directly against CleverLang's bundled POSIX `Net` runtime.
-- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, `clever run tools/clever_protoc.clvr ...`, and `clever c --caps=host` run natively on Windows; for live socket binaries on Windows, link `--caps=host` C output with a Winsock2 host harness or cross-compile for Linux via `--platform linux-x86_64`.
+- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, `clever run tools/clever_protoc.clvr ...`, and `clever c --caps=host` run natively on Windows; because CleverLang 0.4.3's bundled `clever_io.c` targets POSIX (`arpa/inet.h`), use **WSL2 / Linux / macOS** for `clever c --exe`, or link `--caps=host` C output against a Winsock2 host harness.
 
 ## License
 
