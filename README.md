@@ -1,5 +1,8 @@
 # clever-grpc
 
+> [!WARNING]
+> **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements custom pure-CleverLang Protobuf v3, HTTP/2, HPACK, gzip, and gRPC-Web stacks over a pure-CleverLang TLS 1.3 engine that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
+
 Pure CleverLang **Protocol Buffers v3**, **HTTP/2 & gRPC-Web client/server**, **HPACK (RFC 7541)**, **4-pattern gRPC streaming**, **RFC 1952 gzip compression**, **ergonomic client/server builders & router**, and a **pure-CleverLang `.proto` → `.clvr` code generator (`clever-protoc`)**.
 
 - **Zero `unsafe`**, **zero `extern`** across all `src/*.clvr` modules.
